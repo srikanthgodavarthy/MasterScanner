@@ -224,6 +224,47 @@ def _in_rollover_window(symbol: str, expiry, settings=DORE_OPTIONS_DEFAULTS, tod
     return in_stock_rollover_window(expiry, int(getattr(settings, "stock_expiry_rollover_sessions", 1)), today)
 
 
+def high_conviction_threshold(symbol, settings=DORE_OPTIONS_DEFAULTS) -> float:
+    """[2026-12-01, SG request] Minimum confidence for a pre-entry plan to count as 'high
+    conviction' in the primary table: primary_table_min_confidence for stocks (the 🟢 band, 75) and
+    primary_table_min_confidence_index for NIFTY / BANKNIFTY / SENSEX etc. (indices score lower by
+    construction -- their tracking floor is 50 vs 65 for stocks)."""
+    if symbol and is_index_symbol(str(symbol)):
+        return float(getattr(settings, "primary_table_min_confidence_index", 60.0))
+    return float(getattr(settings, "primary_table_min_confidence", 75.0))
+
+
+def is_high_conviction_entry(row, settings=DORE_OPTIONS_DEFAULTS) -> bool:
+    """[2026-12-01, SG request] True for a clean, high-conviction ENTRY recommendation -- the rows
+    the primary table adds beside ACTIVE plans. A row (from active_plan_rows) qualifies when ALL hold:
+      * status is ENTRY_READY or IN_ENTRY_ZONE (valid structure, freshly reaffirmed, not yet entered);
+      * its latest confidence (confidence_at_entry, refreshed every fresh cycle while pre-entry) is at
+        least high_conviction_threshold() -- inclusive;
+      * nothing is blocking entry (activation_blocked_reason empty): a recommendation the underlying
+        isn't confirming, or that is inside the late-entry / expiry no-buy window or held back by the
+        one-strike-per-stock rule, isn't something to act on, so it stays in the Pre-entry panel with
+        its reason;
+      * it isn't inactive (expired / past max holding).
+    primary_table_show_entry_recommendations=False turns the whole rule off."""
+    if not getattr(settings, "primary_table_show_entry_recommendations", True):
+        return False
+    try:
+        if _sval(row.get("status")) not in (DoreOptionsPlanStatus.ENTRY_READY.value,
+                                            DoreOptionsPlanStatus.IN_ENTRY_ZONE.value):
+            return False
+        if row.get("is_inactive") or str(row.get("activation_blocked_reason") or "").strip():
+            return False
+        conf = row.get("confidence_at_entry")
+        if conf is None or isinstance(conf, bool):
+            return False
+        conf = float(conf)
+        if conf != conf:
+            return False
+        return conf >= high_conviction_threshold(row.get("symbol"), settings)
+    except Exception:
+        return False
+
+
 def _is_executable(symbol: str, dte: Optional[int], settings=DORE_OPTIONS_DEFAULTS,
                    expiry=None, today=None) -> bool:
     """[2026-08-25, SG request] Tradability floor, separate from and
@@ -2426,6 +2467,7 @@ def active_plan_rows(open_plans: dict) -> list[dict]:
                 "status": status,
                 "lifecycle_group": _lifecycle_group(status),
                 "confidence_at_entry": plan.confidence_at_entry,
+                "activation_blocked_reason": plan.activation_blocked_reason or "",
                 "entry_triggered_at": plan.entry_triggered_at or "",
                 "entry_locked": plan.entry_locked or None,
                 "saved_stop_loss": plan.sl_locked,

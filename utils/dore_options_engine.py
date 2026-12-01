@@ -377,6 +377,17 @@ class DoreOptionsSettings:
     # never-entered plans stuck on it. Entered (ACTIVE / T1_HIT) plans are left alone.
     stock_expiry_rollover_sessions: int = 1
 
+    # [2026-12-01, SG request: "high conviction strikes in the recommendations primary table"]
+    # The primary DORE table (Today's / Previous Days' Setups) lists ACTIVE (entered) plans; a clean
+    # ENTRY recommendation (ENTRY_READY / IN_ENTRY_ZONE, nothing blocking it) is ALSO listed there when
+    # its latest confidence is at least this value -- the existing 🟢 band in the table (>= 75). Indices
+    # score lower by construction (their tracking floor is 50 vs 65 for stocks), so they get a lower bar.
+    # Everything else stays in the collapsed Pre-entry panel; nothing is dropped. False restores
+    # the ACTIVE-only table.
+    primary_table_show_entry_recommendations: bool  = True
+    primary_table_min_confidence:             float = 75.0
+    primary_table_min_confidence_index:       float = 60.0
+
     # ── Stage 6: Premium Validation ─────────────────────────────
     premium_atr_min_mult: float = 0.05      # premium too low relative to ATR (floor check)
     # [Fix, 2026-09-09, SG report — index PE plans vanishing on a falling
