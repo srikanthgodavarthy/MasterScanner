@@ -733,7 +733,16 @@ class DoreOptionsSettings:
     # outcomes can be sliced by it. Promotion never bypasses: the late-entry cutoff, the
     # Pre-Breakout guard, the portfolio cap, or Blast's own `eligible` preconditions
     # (IV-rank ceiling, convexity floor, days/moneyness limits).
-    enable_blast_promotion:       bool  = True
+    # [2026-11-30, SG request] DEFAULT OFF. Of the first 11 promoted plans 10 stopped out at exactly
+    # 0.0% and none reached T1: the promotion had no check that the premium sits above the plan's own
+    # stop, so a premium already at / below its stop was "entered" and stopped out in the same cycle (a
+    # phantom trade that only diluted the statistics), and a cheap premium also inflates Blast's
+    # convexity term. Blast is display-only again. If it is ever re-enabled, blast_promotion_min_stop_gap_pct
+    # below keeps the stop-bait case out.
+    enable_blast_promotion:       bool  = False
+    # Promotion needs the stop at least this far BELOW the live premium (% of premium). Typical
+    # stops are 22-35% below entry; 10% refuses entries that are effectively already at the stop.
+    blast_promotion_min_stop_gap_pct: float = 10.0
     blast_promotion_min_score:    float = 60.0   # strict: score > 60
     blast_promotion_block_above_zone: bool = True  # don't chase a premium above the entry zone
 

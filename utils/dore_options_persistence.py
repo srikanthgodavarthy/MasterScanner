@@ -1147,7 +1147,7 @@ def _lifecycle_label(status: str, days_active: int, since: str) -> str:
 
 
 def _blast_promotion(row, execution_ok: bool, is_fresh: bool, current_premium,
-                     ez_hi) -> tuple:
+                     ez_hi, stop_loss=None) -> tuple:
     """[2026-11-12, SG request] (promote, note). True when an ENTRY-stage plan
     (valid structure AND freshly reaffirmed this cycle -- the same condition that
     classifies ENTRY_READY / IN_ENTRY_ZONE) has a Gamma-Blast score ABOVE
@@ -1171,6 +1171,14 @@ def _blast_promotion(row, execution_ok: bool, is_fresh: bool, current_premium,
         if (getattr(DORE_OPTIONS_DEFAULTS, "blast_promotion_block_above_zone", True)
                 and ez_hi is not None and current_premium > ez_hi):
             return False, ""
+        # [2026-11-30] The stop must sit clear of the live premium. Without this a premium already
+        # at / below its own stop was promoted and stopped out in the same cycle (0.0% "trade").
+        sl = _positive_float(stop_loss)
+        if sl is not None:
+            px = _positive_float(current_premium)
+            gap_floor = float(getattr(DORE_OPTIONS_DEFAULTS, "blast_promotion_min_stop_gap_pct", 10.0))
+            if px is None or (px - sl) / px * 100.0 < gap_floor:
+                return False, ""
         return True, f"Gamma blast promotion (score {sc:.0f} > {floor:g}, level {gb.get('level')})"
     except Exception:
         return False, ""
@@ -1729,7 +1737,8 @@ def enrich_trade_plans_with_persistence(
                 # and close it again in the same cycle. Placed BEFORE the late-entry /
                 # Pre-Breakout / portfolio-cap guards below so each still applies.
                 blast_promoted = False
-                _promo, _promo_note = _blast_promotion(row, execution_ok, is_fresh, current_premium, _ez_hi)
+                _promo, _promo_note = _blast_promotion(row, execution_ok, is_fresh, current_premium, _ez_hi,
+                                                    getattr(p, "stop_loss", None))
                 if _promo and not in_zone and underlying_ok:
                     in_zone = True
                     blast_promoted = True

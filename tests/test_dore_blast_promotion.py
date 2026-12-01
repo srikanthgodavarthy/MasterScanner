@@ -33,9 +33,16 @@ _spec.loader.exec_module(_h)
 
 
 @pytest.fixture(autouse=True)
-def _restore():
-    keys = ("enable_blast_promotion", "blast_promotion_min_score", "blast_promotion_block_above_zone")
+def _restore(monkeypatch):
+    keys = ("enable_blast_promotion", "blast_promotion_min_score", "blast_promotion_block_above_zone",
+            "blast_promotion_min_stop_gap_pct")
     old = {k: getattr(DORE_OPTIONS_DEFAULTS, k) for k in keys}
+    # [2026-11-30] Promotion is OFF by default now; these tests exercise the feature, so turn it on
+    # (tests that need it off set it False themselves; test_defaults reads a fresh settings object).
+    DORE_OPTIONS_DEFAULTS.enable_blast_promotion = True
+    # Activation depends on the time of day (late-entry cutoff 14:30 IST): pin it so these tests do
+    # not pass or fail with the wall clock.
+    monkeypatch.setattr(persistence, "_ist_now", lambda: datetime(2026, 11, 30, 10, 30, tzinfo=IST))
     yield
     for k, v in old.items():
         setattr(DORE_OPTIONS_DEFAULTS, k, v)
@@ -47,8 +54,13 @@ def _gb(score, eligible=True, level="BLAST"):
 
 # ── helper ───────────────────────────────────────────────────────────
 def test_defaults():
-    assert DORE_OPTIONS_DEFAULTS.enable_blast_promotion is True
-    assert DORE_OPTIONS_DEFAULTS.blast_promotion_min_score == 60.0
+    from utils.dore_options_engine import DoreOptionsSettings
+    fresh = DoreOptionsSettings()
+    assert fresh.enable_blast_promotion is False            # [2026-11-30] Blast is display-only by default
+    assert fresh.blast_promotion_min_score == 60.0 and fresh.blast_promotion_min_stop_gap_pct == 10.0
+    assert _blast_promotion({"gamma_blast": _gb(95)}, True, True, 10.0, 12.0)[0] is True      # fixture turned it on
+    DORE_OPTIONS_DEFAULTS.enable_blast_promotion = False
+    assert _blast_promotion({"gamma_blast": _gb(95)}, True, True, 10.0, 12.0) == (False, "")
 
 
 @pytest.mark.parametrize("score,expected", [(59.9, False), (60.0, False), (60.1, True), (84, True)])
@@ -175,3 +187,44 @@ def test_disabled_flag_restores_old_behaviour():
     d = _plan_dict(_gb(90))
     _, upd = _cycle(d, confirming=True, premium_mult=0.8 * _zone_lo(d) / d["primary"]["premium"])
     assert upd[0].status != DoreOptionsPlanStatus.ACTIVE
+
+
+# ── [2026-11-30] stop guard: no more phantom "entries" at / below the stop ──────
+def test_guard_refuses_a_premium_at_or_near_its_stop():
+    row = {"gamma_blast": _gb(80)}
+    assert _blast_promotion(row, True, True, 2.55, 3.0, stop_loss=2.60)[0] is False   # below the stop
+    assert _blast_promotion(row, True, True, 2.60, 3.0, stop_loss=2.60)[0] is False   # on the stop
+    assert _blast_promotion(row, True, True, 2.70, 3.0, stop_loss=2.60)[0] is False   # 3.7% above: stop-bait
+    assert _blast_promotion(row, True, True, 2.90, 3.0, stop_loss=2.60)[0] is True    # 10.3% above
+    assert _blast_promotion(row, True, True, 3.20, 3.3, stop_loss=2.60)[0] is True    # 18.8% above
+    assert _blast_promotion(row, True, True, 2.70, 3.0)[0] is True                    # no stop supplied: unchanged
+
+
+def test_guard_gap_is_configurable_and_ignores_unusable_stops():
+    row = {"gamma_blast": _gb(80)}
+    DORE_OPTIONS_DEFAULTS.blast_promotion_min_stop_gap_pct = 2.0
+    assert _blast_promotion(row, True, True, 2.70, 3.0, stop_loss=2.60)[0] is True
+    DORE_OPTIONS_DEFAULTS.blast_promotion_min_stop_gap_pct = 10.0
+    for bad in (None, 0, -1.0, float("nan"), "x"):
+        assert _blast_promotion(row, True, True, 2.70, 3.0, stop_loss=bad)[0] is True
+
+
+def test_end_to_end_a_premium_below_its_stop_is_not_promoted_into_an_instant_stop_out():
+    """The case behind the change: promotion used to activate a plan whose premium was already
+    below its own stop, and it closed as STOP_LOSS in the same cycle at 0.0%."""
+    d = _plan_dict(_gb(75))
+    prem, sl = d["primary"]["premium"], d["stop_loss"]
+    _, upd = _cycle(d, confirming=True, premium_mult=(sl * 0.98) / prem)
+    p = upd[0]
+    assert p.entry_locked is None and p.is_open() and p.closed_reason_code in ("", None)
+    assert "promotion" not in (p.activation_reason or "")
+
+
+def test_end_to_end_a_healthy_premium_is_still_promoted():
+    d = _plan_dict(_gb(75))
+    prem, sl = d["primary"]["premium"], d["stop_loss"]
+    px = 3.2                                              # stop 2.60 is 18.8% below; zone is 3.80-4.20
+    assert (px - sl) / px * 100 >= 10 and px < d["entry_zone"][0]
+    _, upd = _cycle(d, confirming=True, premium_mult=px / prem)
+    assert upd[0].status == DoreOptionsPlanStatus.ACTIVE and upd[0].entry_locked == pytest.approx(px, abs=0.01)
+    assert "promotion" in (upd[0].activation_reason or "")
