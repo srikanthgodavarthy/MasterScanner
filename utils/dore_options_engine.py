@@ -419,6 +419,39 @@ class DoreOptionsSettings:
     pcr_bullish_min: float = 1.10
     pcr_bearish_max: float = 0.85
 
+    # [2026-11-12, SG request: strike-level OI context] Until now the OI-
+    # quality score saw ONE chain-wide PCR (identical for every strike and
+    # tier) plus a flat +10 whenever an OI wall existed anywhere -- nothing
+    # about the strike actually being recommended. This adds two signals
+    # that are specific to the candidate strike and, unlike a raw put/call
+    # ratio taken around an OTM strike, are not structurally biased (OTM
+    # calls always sit in call-heavy OI, so a local PCR there reads
+    # "resistance" for EVERY CE regardless of positioning -- it is recorded
+    # as a diagnostic, zone_pcr, but deliberately NOT scored):
+    #   1. OI build-up at the candidate leg: day-over-day OI change read
+    #      together with the premium's own move (long build-up / short
+    #      build-up / short covering / long unwinding).
+    #   2. Wall placement: an opposing OI wall sitting between spot and
+    #      the strike (BLOCKED), or a supporting wall close behind spot.
+    # Additive to the existing PCR/wall terms (which are unchanged), bounded
+    # (max +12 / -16 on the 0-100 OI-quality sub-score, i.e. ~+1.8/-2.4
+    # confidence points at the stock weight of 15). The magnitudes and
+    # thresholds are PROVISIONAL -- reasoned, not fitted -- and every
+    # contribution is stored on the plan (OptionTradePlan.strike_oi) so it
+    # can be measured. enable_strike_oi_context=False restores the previous
+    # behaviour exactly.
+    enable_strike_oi_context: bool = True
+    strike_zone_halfwidth: int = 2             # strikes each side, zone_pcr diagnostic only
+    oi_buildup_min_oi_chg_pct: float = 5.0     # |day-over-day OI change| to count as build/unwind
+    oi_buildup_min_prem_chg_pct: float = 3.0   # |premium change vs prior close| to count as up/down
+    oi_adj_long_buildup: float = 8.0           # OI up + premium up: fresh buyers
+    oi_adj_short_covering: float = 4.0         # OI down + premium up: writers exiting
+    oi_adj_short_buildup: float = -8.0         # OI up + premium down: writers entering
+    oi_adj_long_unwinding: float = -4.0        # OI down + premium down: buyers exiting
+    oi_wall_blocked_adj: float = -8.0          # opposing wall between spot and strike
+    oi_wall_supported_adj: float = 4.0         # supporting wall within the distance below
+    oi_wall_support_max_dist_pct: float = 3.0
+
     # ── Stage 8: Final DORE Score weights (Improvement #8 —
     #    MasterScanner's own signals dominate; sums to 100) ─────
     w_conviction:         float = 30.0
@@ -2085,6 +2118,12 @@ class OptionTradePlan:
     # utils.greeks_attribution's measurements. None when unavailable.
     greeks:                   Optional[dict] = None
 
+    # [2026-11-12, strike-level OI context] What validate_oi_liquidity()
+    # read at the PRIMARY strike (build-up class, OI/premium change, wall
+    # placement, zone PCR, net adjustment) -- stored so the contribution of
+    # each piece can be measured against outcomes. None when disabled.
+    strike_oi:                Optional[dict] = None
+
     # [2026-10-26, SG request -- OBSERVATION ONLY, NON-GATING] Gamma-blast
     # read for the primary strike -- see utils/dore_gamma_blast.py for the
     # definition, components and why it is non-gating. level is NONE |
@@ -3217,8 +3256,93 @@ def validate_premium(
 #  STAGE 7 — OI / Liquidity Validation
 # ══════════════════════════════════════════════════════════════════
 
+def strike_oi_context(
+    strike: float, dir_: str, chain: OptionChainSnapshot, spot: Optional[float],
+    settings: DoreOptionsSettings,
+) -> dict:
+    """Strike-level OI read for ONE candidate strike. Pure function of the
+    chain row; every input that is missing yields None for that signal and
+    a zero adjustment for it -- absence is never scored as evidence.
+
+    build : LONG_BUILDUP | SHORT_COVERING | SHORT_BUILDUP | LONG_UNWINDING
+            | None. Read from the candidate's OWN leg (the contract being
+            bought): OI vs previous-session OI, and premium vs prior close.
+            Both moves must clear their minimum, otherwise None.
+    wall  : BLOCKED | SUPPORTED | None. For a CE the opposing level is the
+            call-OI wall (writers defending a strike above spot), the
+            supporting level the put-OI wall; mirrored for a PE.
+    zone_pcr : put OI / call OI summed over +/-strike_zone_halfwidth strikes
+            around the candidate. DIAGNOSTIC ONLY (see settings note)."""
+    row = chain.strike_premiums.get(strike) or chain.strike_premiums.get(round(strike, 2)) or {}
+    p = "ce" if dir_ == CE else "pe"
+
+    def _num(k):
+        v = row.get(k)
+        return float(v) if isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v) else None
+
+    oi, prev_oi = _num(f"{p}_oi"), _num(f"{p}_prev_oi")
+    ltp, close = _num(f"{p}_premium"), _num(f"{p}_close")
+    oi_chg = round((oi / prev_oi - 1.0) * 100.0, 1) if oi and prev_oi and prev_oi > 0 else None
+    prem_chg = round((ltp / close - 1.0) * 100.0, 1) if ltp and close and close > 0 else None
+
+    build, build_adj = None, 0.0
+    if (oi_chg is not None and prem_chg is not None
+            and abs(oi_chg) >= settings.oi_buildup_min_oi_chg_pct
+            and abs(prem_chg) >= settings.oi_buildup_min_prem_chg_pct):
+        if oi_chg > 0 and prem_chg > 0:
+            build, build_adj = "LONG_BUILDUP", settings.oi_adj_long_buildup
+        elif oi_chg > 0:
+            build, build_adj = "SHORT_BUILDUP", settings.oi_adj_short_buildup
+        elif prem_chg > 0:
+            build, build_adj = "SHORT_COVERING", settings.oi_adj_short_covering
+        else:
+            build, build_adj = "LONG_UNWINDING", settings.oi_adj_long_unwinding
+
+    wall, wall_adj, wall_strike = None, 0.0, None
+    if spot and spot > 0:
+        if dir_ == CE:
+            opp, sup = chain.ce_wall_strike, chain.pe_wall_strike
+            blocked = opp is not None and spot < opp <= strike
+            supported = sup is not None and sup <= spot and (spot - sup) / spot * 100.0 <= settings.oi_wall_support_max_dist_pct
+        else:
+            opp, sup = chain.pe_wall_strike, chain.ce_wall_strike
+            blocked = opp is not None and strike <= opp < spot
+            supported = sup is not None and sup >= spot and (sup - spot) / spot * 100.0 <= settings.oi_wall_support_max_dist_pct
+        if blocked:
+            wall, wall_adj, wall_strike = "BLOCKED", settings.oi_wall_blocked_adj, opp
+        elif supported:
+            wall, wall_adj, wall_strike = "SUPPORTED", settings.oi_wall_supported_adj, sup
+
+    zone_pcr = None
+    step = chain.strike_interval or 0.0
+    if step > 0:
+        reach = settings.strike_zone_halfwidth * step + 1e-6
+        pe_sum = ce_sum = 0.0
+        for k, r in chain.strike_premiums.items():
+            if abs(k - strike) <= reach:
+                pe_sum += float(r.get("pe_oi") or 0.0)
+                ce_sum += float(r.get("ce_oi") or 0.0)
+        zone_pcr = round(pe_sum / ce_sum, 2) if ce_sum > 0 else None
+
+    reasons = []
+    if build:
+        reasons.append(f"Strike OI {build.replace('_', ' ').lower()} "
+                       f"(OI {oi_chg:+.1f}% vs prev session, premium {prem_chg:+.1f}%)")
+    if wall == "BLOCKED":
+        side = "call-writer resistance" if dir_ == CE else "put-writer support"
+        reasons.append(f"Strike OI {side} wall at {wall_strike:g} sits between spot and the {strike:g} strike")
+    elif wall == "SUPPORTED":
+        reasons.append(f"Strike OI {'put' if dir_ == CE else 'call'} wall at {wall_strike:g} close behind spot")
+    return {
+        "build": build, "oi_chg_pct": oi_chg, "prem_chg_pct": prem_chg,
+        "wall": wall, "wall_strike": wall_strike, "zone_pcr": zone_pcr,
+        "adj": round(build_adj + wall_adj, 1), "reasons": reasons,
+    }
+
+
 def validate_oi_liquidity(
     strike: float, dir_: str, chain: OptionChainSnapshot, settings: DoreOptionsSettings,
+    spot: Optional[float] = None,
 ) -> tuple[bool, float, list[str]]:
     row = chain.strike_premiums.get(strike) or chain.strike_premiums.get(round(strike, 2))
     strike_oi = (row or {}).get("ce_oi" if dir_ == CE else "pe_oi", 0.0) or 0.0
@@ -3273,6 +3397,15 @@ def validate_oi_liquidity(
     if wall is not None:
         reasons.append(f"Strong OI {'resistance' if dir_ == CE else 'support'} wall at {wall:g}")
         score += 10
+
+    # [2026-11-12, strike-level OI context] Additive to everything above,
+    # which is unchanged. `spot` is optional so any caller that doesn't
+    # pass it gets exactly the previous behaviour.
+    if settings.enable_strike_oi_context and spot:
+        _ctx = strike_oi_context(strike, dir_, chain, spot, settings)
+        if _ctx["adj"]:
+            score += _ctx["adj"]
+        reasons.extend(_ctx["reasons"])
 
     return True, round(max(0.0, min(100.0, score)), 1), reasons
 
@@ -3345,7 +3478,7 @@ def _build_candidate(label: str, strike_data: dict, dir_: str, chain: OptionChai
     row = chain.strike_premiums.get(strike) or chain.strike_premiums.get(round(strike, 2))
     quote = PremiumQuote.from_chain_row(row or {}, dir_)
     premium_ok, premium, premium_quality, premium_reasons = validate_premium(quote, sig, settings)
-    oi_ok, oi_quality, oi_reasons = validate_oi_liquidity(strike, dir_, chain, settings)
+    oi_ok, oi_quality, oi_reasons = validate_oi_liquidity(strike, dir_, chain, settings, spot=sig.current_price)
 
     risk = premium if (premium_ok and premium) else None
     reward = None
@@ -4171,6 +4304,14 @@ def compute_dore_trade_plan(
             logger.warning("[DORE Options:%s] plan-level Greeks diagnostics failed (non-fatal)",
                            sig.symbol, exc_info=True)
 
+    _strike_oi = None
+    if settings.enable_strike_oi_context:
+        try:
+            _c = strike_oi_context(primary.strike, dir_, chain, sig.current_price, settings)
+            _strike_oi = {k: v for k, v in _c.items() if k != "reasons"}
+        except Exception:
+            logger.warning("[DORE Options:%s] strike OI context failed (non-fatal)", sig.symbol, exc_info=True)
+
     # [2026-10-23, Phase 2 -- DEFAULT OFF] Greeks reachability gate; see
     # DoreOptionsSettings.enable_greeks_gate for the rationale and why it
     # fails open. Runs after targets are final so T1 reflects what ships.
@@ -4395,6 +4536,7 @@ def compute_dore_trade_plan(
         # [2026-10-23, Greeks Phase 1 -- OBSERVATION ONLY]
         greeks=_plan_greeks,
         gamma_blast=_gamma_blast,
+        strike_oi=_strike_oi,
     )
 
 

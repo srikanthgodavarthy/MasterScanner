@@ -1289,6 +1289,31 @@ def _strike_greeks_fields(row: dict, spot: Optional[float]) -> dict:
         return {}
 
 
+def _strike_prev_oi_fields(row: dict, spot: Optional[float]) -> dict:
+    """{ce_prev_oi, pe_prev_oi} for one chain row -- the PREVIOUS session's
+    open interest, so DORE can read OI build-up/unwinding AT the candidate
+    strike (oi vs prev_oi) instead of only the chain-wide PCR. [2026-11-12,
+    strike-level OI context.] Same +/-15%-of-spot capture band as the
+    Greeks (RAM: this dict is held for every shortlisted symbol). Upstox
+    reports prev_oi=0 for a strike with no prior-day OI and for rows it
+    couldn't fill, which is "no data", not "zero OI" -- so a non-positive
+    value is left out rather than recorded, and downstream treats an
+    absent key as unavailable (never as a 100% OI jump)."""
+    try:
+        strike = row.get("strike_price")
+        if spot and strike is not None and spot > 0:
+            if abs(float(strike) / float(spot) - 1.0) > _GREEKS_CAPTURE_MAX_MONEYNESS:
+                return {}
+        out: dict = {}
+        for leg, prefix in (("call_options", "ce"), ("put_options", "pe")):
+            v = ((row.get(leg) or {}).get("market_data") or {}).get("prev_oi")
+            if isinstance(v, (int, float)) and not isinstance(v, bool) and v > 0:
+                out[f"{prefix}_prev_oi"] = float(v)
+        return out
+    except Exception:
+        return {}
+
+
 def _derive_strike_interval(chain: list, atm_strike: Optional[float]) -> float:
     """Real listed strike interval for THIS symbol's THIS expiry, read
     straight off the live chain — not guessed from a static per-symbol
@@ -1505,6 +1530,7 @@ def fetch_oi_resistance(index: str = "NIFTY", expiry_date: str | None = None) ->
                 # existing key above is touched, and DORE treats absent
                 # Greeks as "unavailable", never as zero.
                 **_strike_greeks_fields(r, _greeks_spot),
+                **_strike_prev_oi_fields(r, _greeks_spot),
             }
             for r in chain if r.get("strike_price") is not None
         }
@@ -2589,6 +2615,7 @@ def fetch_stock_atm_option(symbol: str) -> Optional[dict]:
                 # [2026-10-23, Greeks Phase 1] see the identical addition
                 # in fetch_oi_resistance() and _strike_greeks_fields().
                 **_strike_greeks_fields(r, spot),
+                **_strike_prev_oi_fields(r, spot),
             }
             for r in chain if r.get("strike_price") is not None
         }
