@@ -1650,6 +1650,14 @@ def load_portfolio(status: str = "OPEN") -> pd.DataFrame:
     """Load portfolio positions, default OPEN (i.e. currently held)."""
     if not db.is_available():
         return pd.DataFrame()
+    if status == "OPEN":
+        # Rescale positions for any split/bonus since entry BEFORE anyone reads
+        # them (once per day per process; never raises). See utils/corporate_actions.
+        try:
+            from utils.corporate_actions import sync_portfolio_corporate_actions
+            sync_portfolio_corporate_actions()
+        except Exception:
+            logger.exception("load_portfolio: corporate-action sync failed (non-fatal)")
     try:
         if status:
             rows = db.fetch_all(
@@ -2786,6 +2794,10 @@ ALTER TABLE portfolio_positions ADD COLUMN IF NOT EXISTS initial_stop numeric(12
 ALTER TABLE portfolio_positions ADD COLUMN IF NOT EXISTS last_added_at timestamptz;
 ALTER TABLE portfolio_positions ADD COLUMN IF NOT EXISTS add_reason text;
 """
+
+# Split/bonus adjustment log (utils/corporate_actions.py also creates it lazily).
+from utils.corporate_actions import DDL as _CORP_ACTIONS_DDL
+SCHEMA_SQL += _CORP_ACTIONS_DDL
 
 SCHEMA_SQL += """
 -- 9b. DORE OI baseline / premium history

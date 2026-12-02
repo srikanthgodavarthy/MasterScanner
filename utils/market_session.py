@@ -86,3 +86,61 @@ def official_close_final(dt: datetime, is_cas_stock: bool = True) -> bool:
 def last_scan_time(d: date) -> time:
     """Latest wall-clock time any market-data job still has something to do."""
     return schedule_for(d).fo_close
+
+
+# ── Per-symbol helpers (CAS membership = the F&O list) ───────────────────────
+# Kept below the pure wall-clock logic above. The only I/O here is the lazy
+# F&O-universe lookup, and it is injectable/patchable (cas_universe).
+
+import logging as _logging
+
+_log = _logging.getLogger(__name__)
+_universe_warned = False
+
+
+_UNI_TTL_S = 600.0
+_uni_cache: dict = {"t": 0.0, "v": frozenset()}
+
+
+def cas_universe() -> frozenset:
+    """Symbols whose official close comes from the closing auction (the F&O
+    list). Fail-open: if the universe cannot be resolved, return an empty set,
+    i.e. treat nothing as CAS -- the scanner then behaves exactly as it did
+    before CAS support (patches every symbol every cycle) instead of freezing
+    symbols it cannot positively identify."""
+    global _universe_warned
+    import time as _time
+    if _uni_cache["v"] and _time.time() - _uni_cache["t"] < _UNI_TTL_S:
+        return _uni_cache["v"]
+    try:
+        from utils.upstox_client import fo_eligible_symbols
+        uni = frozenset(str(s).upper().replace(".NS", "").strip()
+                        for s in (fo_eligible_symbols() or ()))
+        if uni:
+            _uni_cache.update(t=_time.time(), v=uni)
+        return uni
+    except Exception:
+        if not _universe_warned:
+            _universe_warned = True
+            _log.warning("market_session.cas_universe(): F&O list unavailable -- "
+                         "no symbol will be treated as a CAS stock this process",
+                         exc_info=True)
+        return frozenset()
+
+
+def is_cas_stock(symbol: str, universe: "frozenset | None" = None) -> bool:
+    uni = cas_universe() if universe is None else universe
+    return str(symbol).upper().replace(".NS", "").strip() in uni
+
+
+def symbol_phase(symbol: str, dt: datetime, universe: "frozenset | None" = None) -> str:
+    """phase() for one symbol (CAS membership resolved from the F&O list)."""
+    return phase(dt, is_cas_stock(symbol, universe))
+
+
+def frozen_symbols(symbols, dt: datetime, universe: "frozenset | None" = None) -> frozenset:
+    """Subset of `symbols` whose price is frozen (in the closing auction) at dt."""
+    uni = cas_universe() if universe is None else universe
+    if phase(dt, True) != "CAS":      # cheap exit: nobody is frozen outside the window
+        return frozenset()
+    return frozenset(s for s in symbols if is_cas_stock(s, uni))

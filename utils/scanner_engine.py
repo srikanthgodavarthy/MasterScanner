@@ -1972,6 +1972,29 @@ def build_decision_trail(
     }
 
 
+def _price_phase(symbol) -> str:
+    """Session phase of `symbol` right now (see utils.market_session)."""
+    if not symbol:
+        return ""
+    try:
+        from utils.market_session import symbol_phase
+        from utils.time_utils import now_ist
+        return symbol_phase(symbol, now_ist())
+    except Exception:
+        return ""
+
+
+def _close_source(symbol):
+    if not symbol:
+        return None
+    try:
+        from utils.auction_close import close_source
+        from utils.time_utils import now_ist
+        return close_source(symbol, now_ist().date())
+    except Exception:
+        return None
+
+
 def score_stock(
     df:       pd.DataFrame,
     nifty:    pd.Series,
@@ -2293,6 +2316,10 @@ def score_stock(
         # dropped (NaN/partial) the scan keeps yesterday's cached bar, and %Chg is
         # then YESTERDAY's move; the page uses this to avoid showing it as today's.
         "BarDate":      (str(pd.Timestamp(df.index[-1]).date()) if len(df) else None),
+        # [CAS] CTS / CAS (price frozen) / CLOSE_FINAL / CLOSED, and where today's
+        # close came from once final ("auction", "ltp_post_cas", ...), else None.
+        "PricePhase":   _price_phase(symbol),
+        "CloseSource":  _close_source(symbol),
         "Entry":        r.entry,
         "SL":           r.sl,
         "T1":           r.t1,
@@ -3166,7 +3193,8 @@ _BATCH_SIZE = 150
 
 
 def _missing_today_bar(data: dict, symbols, source: str = "yfinance",
-                        max_live_age_seconds: float | None = 90.0) -> tuple:
+                        max_live_age_seconds: float | None = 90.0,
+                        now=None) -> tuple:
     """
     Single authoritative definition of "does this symbol's cached history
     need a live price fetch right now". This used to be inlined inside
@@ -3212,11 +3240,31 @@ def _missing_today_bar(data: dict, symbols, source: str = "yfinance",
     if not has_today_bar:
         return missing
 
+    # [CAS] Symbols that need no live refetch: (a) CAS stocks inside the closing
+    # auction, whose price is frozen -- a refetch returns the same last price and
+    # only burns quota; (b) symbols whose official auction close is already in
+    # today's bar. Both only apply to symbols that already HAVE today's bar
+    # (a missing bar is still fetched once above).
+    from utils import auction_close as _ac, market_session as _ms
+    from utils.time_utils import now_ist as _now_ist
+    _now = now or _now_ist()
+    _frozen = _ms.frozen_symbols(has_today_bar, _now)
+    _skip = {s for s in has_today_bar if _ac.is_final(s, _now.date())}
+
     from utils.history_store import get_live_fetch_age
     ages = get_live_fetch_age(source, has_today_bar)
+    # A frozen symbol is only safe to skip if its bar was patched AFTER the
+    # freeze began; a bar patched at 15:10 misses the 15:10-15:15 trades.
+    if _frozen:
+        from datetime import datetime as _dt
+        _freeze_at = _dt.combine(_now.date(), _ms.schedule_for(_now.date()).cts_end_cas,
+                                 tzinfo=_now.tzinfo)
+        _since_freeze = (_now - _freeze_at).total_seconds()
+        # age <= time-since-freeze  <=>  last fetch happened after the freeze
+        _skip |= {s for s in _frozen if s in ages and ages[s] <= _since_freeze}
     stale = tuple(
         sym for sym in has_today_bar
-        if sym not in ages or ages[sym] > max_live_age_seconds
+        if sym not in _skip and (sym not in ages or ages[sym] > max_live_age_seconds)
     )
     return tuple(dict.fromkeys(missing + stale))
 
@@ -3367,6 +3415,11 @@ def run_scanner(
                     live_prices.update(_fetch_live_prices(tuple(missing_live)))
             else:
                 live_prices = _fetch_live_prices(stale_syms)
+            # [CAS] tag frozen/final quotes, make the auction close the day's
+            # close, and drop quotes for symbols already final today.
+            from utils.auction_close import apply_to_live_quotes
+            from utils.time_utils import now_ist as _now_ist_cas
+            live_prices = apply_to_live_quotes(live_prices, _now_ist_cas())
             all_data    = _patch_live_prices(all_data, live_prices)
 
             # Persist the live-patched bars back into the RAM cache so a

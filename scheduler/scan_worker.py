@@ -112,6 +112,8 @@ import traceback
 
 import pandas as pd
 
+from utils.time_utils import now_ist
+
 logger = logging.getLogger("scan_worker")
 
 # ── Live Scanner sub-scheduler tuning ─────────────────────────────────
@@ -525,6 +527,41 @@ JOBS = [
 
 
 
+class _NothingToScore(Exception):
+    """Control flow only: every symbol in this batch is frozen/final and was
+    already scored, so there is nothing to compute."""
+
+
+_FINAL_CLOSE_SOURCES = ("auction", "ltp_post_cas", "ltp_no_auction")
+
+
+def _cas_filter_chunk(chunk, merged, frozen_scored, final_scored) -> list:
+    """Drop symbols whose price cannot have changed since their last scored row:
+    CAS stocks inside the closing auction, and symbols already scored on their
+    final auction close. Anything not yet scored this phase is kept (so a
+    restart mid-auction still produces one row per symbol)."""
+    try:
+        from utils.market_session import frozen_symbols
+        from utils.auction_close import is_final
+        now = now_ist()
+        frozen = frozen_symbols(chunk, now)
+        skip = {s for s in frozen if s in frozen_scored and s in merged}
+        skip |= {s for s in chunk
+                 if s in final_scored and s in merged and is_final(s, now.date())}
+        return [s for s in chunk if s not in skip]
+    except Exception:
+        logger.exception("[live_scanner] CAS chunk filter failed -- scoring the whole chunk")
+        return list(chunk)
+
+
+def _cas_note_scored(key, rec, frozen_scored, final_scored) -> None:
+    ph = rec.get("PricePhase")
+    if ph == "CAS":
+        frozen_scored.add(key)
+    if ph == "CLOSE_FINAL" and rec.get("CloseSource") in _FINAL_CLOSE_SOURCES:
+        final_scored.add(key)
+
+
 def _live_scan_records(df: pd.DataFrame) -> list[dict]:
     if df is None or df.empty:
         return []
@@ -807,6 +844,13 @@ def _run_live_scanner_loop(interval_secs: int = LIVE_SCANNER_INTERVAL_SECS,
 
     merged: dict = {}   # symbol -> latest scored row dict, carried across cycles
 
+    # [CAS, 2026-12] Symbols already scored on a frozen (closing-auction) price,
+    # and on their final auction close, today. Re-scoring them is pure waste --
+    # same input, same output -- and this process is CPU-constrained. Reset daily.
+    _cas_day = None
+    _frozen_scored: set = set()
+    _final_scored: set = set()
+
     # [2026-08-07] Same edge-triggered-logging reasoning as _run_loop above.
     was_paused = False
 
@@ -885,6 +929,11 @@ def _run_live_scanner_loop(interval_secs: int = LIVE_SCANNER_INTERVAL_SECS,
                 )
 
         cycle_started = time.time()
+        _today_cas = now_ist().date()
+        if _cas_day != _today_cas:
+            _cas_day = _today_cas
+            _frozen_scored.clear()
+            _final_scored.clear()
 
         # [2026-08-31, latency fix] Moved from per-batch to once per cycle.
         # Previously wait_for_priority() ran before EVERY sub-batch — if a
@@ -973,6 +1022,13 @@ def _run_live_scanner_loop(interval_secs: int = LIVE_SCANNER_INTERVAL_SECS,
                 df_batch = None
                 try:
                     from utils.scan_health_monitor import job_memory_delta
+                    to_score = _cas_filter_chunk(chunk, merged, _frozen_scored, _final_scored)
+                    if len(to_score) < len(chunk):
+                        logger.info("[live_scanner] batch %d/%d: %d CAS symbol(s) frozen/final -- "
+                                    "keeping last scored row", batch_i + 1, n_batches,
+                                    len(chunk) - len(to_score))
+                    if not to_score:
+                        raise _NothingToScore()
                     with job_memory_delta(f"live_scanner_batch[{batch_i + 1}/{n_batches}]"):
                         # [2026-09-03] enrich_setup_persistence=False — this
                         # batched call used to also run setup-plan
@@ -981,7 +1037,7 @@ def _run_live_scanner_loop(interval_secs: int = LIVE_SCANNER_INTERVAL_SECS,
                         # run_scanner()'s docstring) on every single batch,
                         # 20x/cycle. Skipped here; done once, cycle-level,
                         # below "# end of batches loop" instead.
-                        df_raw = compute_live_scan_batch(chunk, settings=cycle_settings, nifty_series=cycle_nifty_series,
+                        df_raw = compute_live_scan_batch(to_score, settings=cycle_settings, nifty_series=cycle_nifty_series,
                                                           enrich_setup_persistence=False)
                     df_batch = apply_regime_layer(df_raw, regime_ctx) if (regime_ctx and df_raw is not None and not df_raw.empty) else df_raw
                     n_ok = 0
@@ -991,8 +1047,11 @@ def _run_live_scanner_loop(interval_secs: int = LIVE_SCANNER_INTERVAL_SECS,
                             merged[key] = rec
                             batch_records[key] = rec
                             n_ok += 1
+                            _cas_note_scored(key, rec, _frozen_scored, _final_scored)
                     logger.info("[live_scanner] batch %d/%d done: %d/%d symbols (%.1fs)",
-                                batch_i + 1, n_batches, n_ok, len(chunk), time.time() - batch_started)
+                                batch_i + 1, n_batches, n_ok, len(to_score), time.time() - batch_started)
+                except _NothingToScore:
+                    pass
                 except Exception:
                     logger.exception(
                         "[live_scanner] batch %d/%d failed — those %d symbol(s) keep their last-good "

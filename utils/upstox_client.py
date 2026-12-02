@@ -1651,8 +1651,34 @@ def fetch_batch_today_ohlc_upstox(symbols: list) -> dict:
                 "low":    ohlc.get("low"),
                 "close":  close,
                 "volume": quote.get("volume"),
+                # Time of the last trade (naive IST) or None. Used by
+                # utils.auction_close to tell a pre-auction frozen LTP from
+                # the closing-auction print.
+                "ltt":    _parse_last_trade_time(quote.get("last_trade_time")),
             }
     return result
+
+
+def _parse_last_trade_time(raw):
+    """Upstox last_trade_time -> naive IST datetime, or None when absent or
+    unparseable. Accepts epoch milliseconds/seconds (int or numeric str) or an
+    ISO string. Never raises."""
+    if raw in (None, "", 0, "0"):
+        return None
+    try:
+        from datetime import datetime, timezone, timedelta
+        ist = timezone(timedelta(hours=5, minutes=30))
+        if isinstance(raw, (int, float)) or str(raw).strip().isdigit():
+            v = float(raw)
+            if v > 1e11:      # milliseconds
+                v /= 1000.0
+            return datetime.fromtimestamp(v, tz=ist).replace(tzinfo=None)
+        dt = datetime.fromisoformat(str(raw))
+        if dt.tzinfo is not None:
+            dt = dt.astimezone(ist).replace(tzinfo=None)
+        return dt
+    except Exception:
+        return None
 
 
 # ══════════════════════════════════════════════════════════════════

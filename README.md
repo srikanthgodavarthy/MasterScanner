@@ -42,6 +42,15 @@ unattended via a background scheduler.
 
 ---
 
+## 🔔 Closing Auction Session (CAS) handling
+
+* `utils/market_session.py` — date-aware schedule; `frozen_symbols()` / `symbol_phase()` resolve CAS membership from the F&O list (fail-open: unknown universe = nobody frozen).
+* **Frozen prices** — during the auction a CAS stock is not re-fetched (if its bar was patched after the freeze began) and not re-scored by the live-scanner loop. Scan rows carry `PricePhase` (CTS / CAS / CLOSE_FINAL / CLOSED).
+* **Auction close as the daily close** — `utils/auction_close.py` decides when a bar holds the official close (`CloseSource`: `auction`, `ltp_post_cas`, `ltp_no_auction`), widens H/L to include it, and locks it for the day.
+* **Split/bonus** — `utils/corporate_actions.py` rescales OPEN `portfolio_positions` (qty ×f, entry ÷f, initial_stop ÷f) once per ex-date, logged in `portfolio_corporate_actions`; runs from `load_portfolio()` at most once a day per process.
+
+---
+
 ## 🗂️ Project Structure
 
 ```
