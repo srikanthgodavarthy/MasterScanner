@@ -1,0 +1,88 @@
+"""
+market_session.py -- date-aware NSE/BSE equity session schedule, incl. the
+Closing Auction Session (CAS).
+
+Why this exists
+---------------
+Since 2026-08-03, stocks in the F&O list (CAS stocks) stop continuous trading
+at 15:15; their official close comes from a closing auction (reference-price
+transition 15:15-15:20, order entry 15:20-~15:30, matching to ~15:35).
+Non-F&O stocks still trade to 15:30; stock/index F&O trade to 15:40.
+During 15:15-15:35 a CAS stock's price is FROZEN, and the auction close can
+differ materially from the last traded price. A scanner that treats the last
+tick as the close, or keeps "scanning" a frozen stock, acts on stale data.
+
+From 2026-12-07 (SEBI circular, Oct 2026) the rules change again: ALL stocks
+trade continuously to 15:30, CAS shrinks to 15:30-15:40, F&O trades to 15:45.
+The schedule below is therefore selected by DATE, not hard-coded.
+
+Pure wall-clock logic, no I/O. NSE holiday calendar is NOT handled here
+(see utils/nse_calendar.py).
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass
+from datetime import date, datetime, time
+from typing import Optional
+
+CAS_START_DATE = date(2026, 8, 3)
+CAS_V2_START_DATE = date(2026, 12, 7)
+
+
+@dataclass(frozen=True)
+class SessionSchedule:
+    name: str
+    cts_end_cas: time      # continuous trading ends for CAS (F&O-list) stocks
+    cts_end_other: time    # continuous trading ends for all other stocks
+    cas_end: Optional[time]  # auction fully done / official close known (None = no CAS)
+    fo_close: time         # stock-F&O last trade
+
+
+_PRE_CAS = SessionSchedule("pre-CAS", time(15, 30), time(15, 30), None, time(15, 30))
+_CAS_V1 = SessionSchedule("CAS-v1", time(15, 15), time(15, 30), time(15, 35), time(15, 40))
+_CAS_V2 = SessionSchedule("CAS-v2", time(15, 30), time(15, 30), time(15, 40), time(15, 45))
+
+
+def schedule_for(d: date) -> SessionSchedule:
+    if d >= CAS_V2_START_DATE:
+        return _CAS_V2
+    if d >= CAS_START_DATE:
+        return _CAS_V1
+    return _PRE_CAS
+
+
+def continuous_end(d: date, is_cas_stock: bool) -> time:
+    s = schedule_for(d)
+    return s.cts_end_cas if is_cas_stock else s.cts_end_other
+
+
+def phase(dt: datetime, is_cas_stock: bool = True) -> str:
+    """One of: PRE_OPEN, CTS, CAS (auction running, price frozen),
+    CLOSE_FINAL (official close published), CLOSED."""
+    t = dt.time()
+    s = schedule_for(dt.date())
+    if dt.weekday() >= 5 or t < time(9, 0):
+        return "CLOSED"
+    if t < time(9, 15):
+        return "PRE_OPEN"
+    end = continuous_end(dt.date(), is_cas_stock)
+    if t < end:
+        return "CTS"
+    if is_cas_stock and s.cas_end is not None:
+        return "CAS" if t < s.cas_end else "CLOSE_FINAL"
+    return "CLOSE_FINAL"
+
+
+def price_is_frozen(dt: datetime, is_cas_stock: bool = True) -> bool:
+    """True while a CAS stock's last price is NOT a live price."""
+    return phase(dt, is_cas_stock) == "CAS"
+
+
+def official_close_final(dt: datetime, is_cas_stock: bool = True) -> bool:
+    """True once today's official (auction) close can be trusted as the daily close."""
+    return phase(dt, is_cas_stock) == "CLOSE_FINAL"
+
+
+def last_scan_time(d: date) -> time:
+    """Latest wall-clock time any market-data job still has something to do."""
+    return schedule_for(d).fo_close

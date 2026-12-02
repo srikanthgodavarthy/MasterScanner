@@ -67,6 +67,11 @@ def is_market_hours_ist(dt: "datetime | None" = None) -> bool:
     from datetime import time as _time, timedelta as _timedelta
     open_t = (datetime.combine(dt.date(), _time(MARKET_OPEN_HOUR, MARKET_OPEN_MIN), tzinfo=dt.tzinfo)
               - _timedelta(minutes=MARKET_HOURS_BUFFER_MINS))
-    close_t = (datetime.combine(dt.date(), _time(MARKET_CLOSE_HOUR, MARKET_CLOSE_MIN), tzinfo=dt.tzinfo)
+    # CAS-aware close: stock-F&O trade past 15:30 (15:40 from 2026-08-03,
+    # 15:45 from 2026-12-07), so the window follows the date-aware schedule
+    # instead of the old fixed 15:30. Never earlier than the legacy close.
+    from utils.market_session import last_scan_time as _last_scan_time
+    _close = max(_last_scan_time(dt.date()), _time(MARKET_CLOSE_HOUR, MARKET_CLOSE_MIN))
+    close_t = (datetime.combine(dt.date(), _close, tzinfo=dt.tzinfo)
                + _timedelta(minutes=MARKET_HOURS_BUFFER_MINS))
     return open_t <= dt <= close_t
