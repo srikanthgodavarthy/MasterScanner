@@ -384,7 +384,9 @@ class DoreOptionsSettings:
     # score lower by construction (their tracking floor is 50 vs 65 for stocks), so they get a lower bar.
     # Everything else stays in the collapsed Pre-entry panel; nothing is dropped. False restores
     # the ACTIVE-only table.
-    primary_table_show_entry_recommendations: bool  = True
+    # [2026-12-01, SG request: "pre-entry - not required"] OFF. The primary table lists ACTIVE (entered)
+    # plans only; the high-conviction ENTRY rows added earlier the same day are an opt-in again.
+    primary_table_show_entry_recommendations: bool  = False
     primary_table_min_confidence:             float = 75.0
     primary_table_min_confidence_index:       float = 60.0
 
@@ -588,7 +590,24 @@ class DoreOptionsSettings:
     # management/activation guard, not a new Stage-1 score.
     require_underlying_confirmation: bool = True
     activation_underlying_ema_buffer_pct: float = 0.0
-    enable_ema_thesis_exit: bool = True
+    # [2026-12-01, SG request: "once locked into entry, let it move to SL"] OFF. An ENTERED plan
+    # now leaves only through its stop-loss (which the T1 breakeven bump tightens), Target 2, the
+    # 2-session limit, or contract expiry. The three underlying-based exits below are kept, behind
+    # flags, so they can be switched back on: the EMA9 thesis exit here, the structural-invalidation
+    # exit (enable_structural_invalidation_exit) and replacing the weakest active plan when the book
+    # is full (active_cap_retires_weakest).
+    enable_ema_thesis_exit: bool = False
+    enable_structural_invalidation_exit: bool = False
+    active_cap_retires_weakest: bool = False
+
+    # [2026-12-01, SG request: "Total 10 - high conviction stocks only active"] Which plans may ENTER.
+    # Both gates apply at the moment of entry AND at mint (an ineligible candidate is never tracked,
+    # so it cannot sit pre-entry blocking an eligible strike on the same stock). The Live Scan table
+    # is unaffected. The cap of 10 is MAX_ACTIVE_DORE_OPTIONS_PLANS in dore_options_persistence.
+    #   activation_high_conviction_only: confidence >= high_conviction_threshold (75 for stocks)
+    #   activation_stocks_only:          index options (NIFTY / BANKNIFTY / SENSEX ...) never enter
+    activation_high_conviction_only: bool = True
+    activation_stocks_only: bool = True
 
     # [2026-09-21, late-entry cutoff] No NEW activation (entry lock) at or
     # after this IST wall-clock time. Motivation, from the first 11 closed

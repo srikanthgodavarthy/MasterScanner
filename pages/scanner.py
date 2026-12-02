@@ -4524,22 +4524,17 @@ def _strike_status(plan_status):
 
 
 def _dore_row_listed(row) -> bool:
-    """Which plans the primary DORE table (Today's / Previous Days' Setups) lists: ACTIVE (entered)
-    plans, plus HIGH-CONVICTION ENTRY recommendations.
-    [2026-11-17, SG request] ENTRY plans were removed from this table -- previously those with an
-    active Blast were listed.
-    [2026-12-01, SG request: "high conviction strikes in the recommendations primary table"] A
-    clean ENTRY recommendation is listed again, but only when it is high conviction (latest
-    confidence >= the 🟢 band, 75 for stocks / 60 for indices, and nothing blocking entry -- see
-    utils.dore_options_persistence.is_high_conviction_entry). Every other ENTRY, plus WAITING and
-    TRACKED plans, stay open and watched in the collapsed "Pre-entry plans" panel
-    (see _dore_split_rows), so nothing open disappears."""
+    """Which plans the primary DORE table lists: ACTIVE (entered) plans, plus -- only when
+    primary_table_show_entry_recommendations is switched on -- HIGH-CONVICTION ENTRY recommendations.
+    [2026-12-01, SG request: "pre-entry - not required"] The switch is OFF by default, so the table
+    is ACTIVE plans only and the Pre-entry panel is gone. Pre-entry plans still exist in the database
+    (a plan has to be tracked before it can enter); they are just not shown."""
     stt = _strike_status(row.get("status"))
     if stt == "ACTIVE":
         return True
     if stt == "ENTRY":
         from utils.dore_options_persistence import is_high_conviction_entry
-        return is_high_conviction_entry(row)
+        return is_high_conviction_entry(row)      # False unless the switch is on
     return False
 
 
@@ -5059,6 +5054,9 @@ def _dore_options_closed_plans_table_html(df: pd.DataFrame, empty_msg: str = "No
         # expired, superseded/retired (see closed_plan_display_status()).
         if status.endswith("SL"):
             color, bg, border = "#f85149", "rgba(248,81,73,0.10)", "rgba(248,81,73,0.28)"
+        elif status.endswith("Timeout"):
+            # a timeout is neither a win nor a stop-out: amber, not the green of Closed · T1 / T2
+            color, bg, border = "#d29922", "rgba(210,153,34,0.12)", "rgba(210,153,34,0.30)"
         elif status.startswith("Closed"):
             color, bg, border = "#3fb950", "rgba(63,185,80,0.10)", "rgba(63,185,80,0.28)"
         else:
@@ -5313,16 +5311,15 @@ def _render_dore_options_active_plans_tab() -> None:
     # Retired panels below are rendered on EVERY path, including when nothing is
     # listed above -- they used to sit after the early returns, so an empty main
     # table also hid the Retired panel.
-    rows, pre_entry_rows = _dore_split_rows(all_rows)
+    # [2026-12-01, SG request: "pre-entry - not required"] ACTIVE plans only; pre-entry plans are
+    # still tracked (they must be, to enter) but are not shown.
+    rows, _pre_entry_rows = _dore_split_rows(all_rows)
 
     if not open_plans:
-        st.info("No open DORE Options plans right now. A plan is locked automatically the "
-                 "first time a contract (symbol + direction + strike + expiry) is seen by "
-                 "the live scan.")
+        st.info("No open DORE Options plans right now. A plan enters only when a high-conviction "
+                 "stock option's premium reaches its entry zone and the underlying confirms.")
     elif not rows:
-        # [2026-12-01] ACTIVE plans + high-conviction ENTRY recommendations; the rest are in the
-        # Pre-entry panel.
-        st.info("No ACTIVE plans and no high-conviction recommendations right now.")
+        st.info("No ACTIVE plans right now.")
     else:
         # [2026-11-17, SG request] ACTIVE plans: latest ENTRY TIME first (entry_triggered_at, to
         # the second). [2026-12-01, SG request] High-conviction ENTRY recommendations sit above
@@ -5337,15 +5334,13 @@ def _render_dore_options_active_plans_tab() -> None:
         rows_df = pd.DataFrame(shown_rows)
         _more = (f" — showing the {len(shown_active)} latest, {len(overflow_rows)} more in the panel below"
                  if overflow_rows else "")
-        _rec = ""
-        if entry_rows:
-            from utils.dore_options_engine import DORE_OPTIONS_DEFAULTS as _S
-            _rec = (f"{len(entry_rows)} high-conviction recommendation(s) awaiting entry "
-                    f"(🟢 ≥ {_S.primary_table_min_confidence:g}, indices ≥ {_S.primary_table_min_confidence_index:g}; "
-                    "status ENTRY) · ")
-        st.caption(f"{_rec}{len(active_all)} active (entry locked), latest entry first{_more} — independent of "
-                   "whether this cycle's live scan reproduced the contract. Auto-closes once the contract's "
-                   "own expiry passes.")
+        from utils.dore_options_persistence import MAX_ACTIVE_DORE_OPTIONS_PLANS as _CAP
+        _of = f" of {_CAP}" if _CAP else ""
+        _rec = f"{len(entry_rows)} high-conviction recommendation(s) awaiting entry · " if entry_rows else ""
+        st.caption(f"{_rec}{len(active_all)}{_of} active (entry locked), latest entry first{_more} — high-conviction "
+                   "stocks only. An entered plan leaves only at its stop-loss, Target 2, the 2-session "
+                   "limit or the contract's expiry — independent of whether this cycle's live scan "
+                   "reproduced the contract.")
 
         # [Options-buying UI request] Today's vs Previous Days' Setups tabs —
         # same split/rationale as _render_active_plans_tab's equity table:
@@ -5376,44 +5371,21 @@ def _render_dore_options_active_plans_tab() -> None:
             except Exception:
                 logger.exception("[scanner] DORE more-active-plans panel failed to render (non-fatal)")
 
-    # Open plans not shown in the main table (WAITING / TRACKED / ENTRY below the conviction bar or blocked).
-    if pre_entry_rows:
-        try:
-            with st.expander(f"👀 Pre-entry plans not shown above ({len(pre_entry_rows)})", expanded=False):
-                st.caption("Still open and being watched, but not entered yet: ENTRY below the "
-                           "conviction bar or blocked, WAITING, or TRACKED. High-conviction ENTRY "
-                           "recommendations are in the table above; the rest move up when entry "
-                           "triggers (and to Retired below if they expire first).")
-                _n_waiting = sum(1 for r in pre_entry_rows if _strike_status(r.get("status")) == "WAITING")
-                if _n_waiting:
-                    st.button(f"🧹 Clear all WAITING ({_n_waiting})", key="dore_clear_waiting",
-                              on_click=_clear_waiting_dore_plans,
-                              help="Closes every WAITING plan that has not entered (nothing is deleted; they move "
-                                   "to Recently Retired / Closed > Never entered). ENTRY, TRACKED and ACTIVE "
-                                   "plans are never touched. A contract the live scan still produces can be "
-                                   "tracked again on a later cycle.")
-                st.markdown(_dore_options_active_plans_table_html(pd.DataFrame(pre_entry_rows)),
-                            unsafe_allow_html=True)
-        except Exception:
-            logger.exception("[scanner] DORE pre-entry panel failed to render (non-fatal)")
-
     # [Sprint 1 — Portfolio Admission UI, 2026-08-05] Recently Retired / Closed
     # panel, so Duplicate Suppression / Portfolio Manager retirements (and the
     # pre-existing Expired / Max-holding-period auto-closes) are visible instead
     # of a plan just quietly vanishing. Own try/except + _is_available guard: a
     # failure here shouldn't take down the Active Plans table itself.
     try:
-        from utils.supabase_client import (load_recently_closed_dore_options_plans,
-                                           load_recently_closed_never_entered_dore_options_plans)
-        with st.expander("🗂️ Recently Retired / Closed Plans", expanded=False):
-            closed_df = load_recently_closed_dore_options_plans(limit=30)
-            st.markdown(_dore_options_closed_plans_table_html(closed_df), unsafe_allow_html=True)
-            # [2026-11-10] Never-entered closures get their own list (they stay out of the
-            # traded list above so a stale sweep can't push real SL / T2 closures out).
-            st.markdown("**Never entered** — expired or superseded before entry (not traded)")
-            never_df = load_recently_closed_never_entered_dore_options_plans(limit=30)
+        from utils.supabase_client import load_recently_closed_dore_options_plans
+        # [2026-12-01, SG request] Recently closed = entered plans that closed at T1, T2, SL or the
+        # 2-session timeout (or contract expiry, the same time exit). Never-entered closes are not
+        # listed any more (pre-entry is not shown).
+        with st.expander("🗂️ Recently Closed Plans — T1 · T2 · SL · Timeout", expanded=False):
+            closed_df = load_recently_closed_dore_options_plans(limit=30, exits_only=True)
             st.markdown(_dore_options_closed_plans_table_html(
-                never_df, empty_msg="No never-entered plans have closed recently."), unsafe_allow_html=True)
+                closed_df, empty_msg="No plans have closed at T1, T2, SL or timeout yet."),
+                unsafe_allow_html=True)
     except Exception:
         logger.exception("[scanner] recently-closed DORE Options panel failed to render (non-fatal)")
 

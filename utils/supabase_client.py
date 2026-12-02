@@ -1463,7 +1463,20 @@ def load_open_dore_options_plan_symbols() -> set:
     return symbols
 
 
-def load_recently_closed_dore_options_plans(limit: int = 15, entered_only: bool = True) -> pd.DataFrame:
+# [2026-12-01, SG request: "recently closed should be the ones which closes with T1, T2, SL or
+# 2 days timeout"] The exits an ENTERED plan has left. STOP_LOSS / TARGET_2 are the stop and T2;
+# TIMEOUT (2 sessions) and EXPIRY (the contract's own expiry) are the time exits; a plan that had
+# reached T1 (t1_hit_at set) belongs here whatever closed it -- the same "Closed · T1" rule as
+# closed_plan_display_status(). Older thesis / structural / replaced-by-stronger closes that never
+# reached T1 are not in this list. Everything stays in the table; only this view is narrowed.
+_DORE_CLOSED_EXIT_SQL = (
+    "(closed_reason_code IN ('STOP_LOSS', 'TARGET_2', 'TIMEOUT', 'EXPIRY')"
+    " OR COALESCE(t1_hit_at::text, '') <> '')"
+)
+
+
+def load_recently_closed_dore_options_plans(limit: int = 15, entered_only: bool = True,
+                                            exits_only: bool = False) -> pd.DataFrame:
     """[Sprint 1 — Portfolio Admission UI] Most recently CLOSED DORE
     Options plans, newest first.
 
@@ -1475,7 +1488,11 @@ def load_recently_closed_dore_options_plans(limit: int = 15, entered_only: bool 
     while still pre-entry) are excluded. Previously ONE stale sweep closed
     13 never-entered plans in the same minute and, with ORDER BY closed_at
     DESC LIMIT 15, pushed every real SL / T2 closure out of the table.
-    entered_only=False restores the old all-closures behavior."""
+    entered_only=False restores the old all-closures behavior.
+
+    [2026-12-01] exits_only=True further narrows the entered plans to those that closed on an exit
+    in _DORE_CLOSED_EXIT_SQL (T1 / T2 / SL / timeout). Off by default so other callers are unchanged;
+    the Active Plans tab passes True."""
     if not db.is_available():
         return pd.DataFrame()
     try:
@@ -1484,6 +1501,8 @@ def load_recently_closed_dore_options_plans(limit: int = 15, entered_only: bool 
             where += (" AND (entry_triggered_at IS NOT NULL"
                       " OR closed_reason_code IN ('STOP_LOSS', 'TARGET_2'))"
                       " AND COALESCE(closed_reason_code, '') <> 'STALE_NO_ENTRY'")
+        if exits_only:
+            where += " AND entry_locked IS NOT NULL AND " + _DORE_CLOSED_EXIT_SQL
         rows = db.fetch_all(
             f"SELECT * FROM dore_options_plans WHERE {where} "
             "ORDER BY closed_at DESC LIMIT %s",

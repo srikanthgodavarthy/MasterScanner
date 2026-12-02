@@ -234,6 +234,26 @@ def high_conviction_threshold(symbol, settings=DORE_OPTIONS_DEFAULTS) -> float:
     return float(getattr(settings, "primary_table_min_confidence", 75.0))
 
 
+def activation_eligibility(symbol, confidence, settings=DORE_OPTIONS_DEFAULTS) -> tuple:
+    """[2026-12-01, SG request] (eligible, reason): may this symbol / confidence ENTER (and be minted)?
+    High-conviction stocks only: an index is never eligible while activation_stocks_only is on, and a
+    stock needs confidence >= high_conviction_threshold (inclusive) while
+    activation_high_conviction_only is on. NaN / missing confidence is not eligible. Never raises;
+    a settings error fails OPEN (eligible) so a bug here cannot silence every plan."""
+    try:
+        if getattr(settings, "activation_stocks_only", True) and symbol and is_index_symbol(str(symbol)):
+            return False, "Index options are not activated (stocks only)"
+        if getattr(settings, "activation_high_conviction_only", True):
+            bar = high_conviction_threshold(symbol, settings)
+            c = float(confidence) if confidence is not None and not isinstance(confidence, bool) else float("nan")
+            if not c >= bar:
+                shown = "n/a" if c != c else f"{c:.0f}"
+                return False, f"Below the high-conviction bar (confidence {shown} < {bar:g})"
+        return True, ""
+    except Exception:
+        return True, ""
+
+
 def is_high_conviction_entry(row, settings=DORE_OPTIONS_DEFAULTS) -> bool:
     """[2026-12-01, SG request] True for a clean, high-conviction ENTRY recommendation -- the rows
     the primary table adds beside ACTIVE plans. A row (from active_plan_rows) qualifies when ALL hold:
@@ -305,7 +325,13 @@ def _is_executable(symbol: str, dte: Optional[int], settings=DORE_OPTIONS_DEFAUL
 # Set an int (it was 10) to restore the cap AND the retire-the-weakest behaviour. Same-contract
 # duplicate suppression (_blocking_open_plan / MATERIALLY_BETTER_MARGIN) is separate, unchanged.
 # Note this lifts the only limit on simultaneous open option positions.
-MAX_ACTIVE_DORE_OPTIONS_PLANS: Optional[int] = None
+#
+# [2026-12-01, SG request: "Total 10 - high conviction stocks only active"] Cap restored to 10, now
+# with the two things that made it fail in November: only HIGH-CONVICTION STOCK plans may enter
+# (activation_eligibility), so the book can no longer fill with 64-69 confidence plans, and an
+# entered plan is never retired to make room (active_cap_retires_weakest=False) -- a new candidate
+# simply waits for a slot. None restores unlimited.
+MAX_ACTIVE_DORE_OPTIONS_PLANS: Optional[int] = 10
 
 # Minimum confidence_score edge a new candidate must clear over an
 # existing OPEN plan's confidence_at_entry before it's allowed to
@@ -419,12 +445,13 @@ CLOSE_REASON_STRUCTURAL_INVALIDATION = "STRUCTURAL_INVALIDATION"
 DISPLAY_STATUS_CLOSED_SL = "Closed · SL"
 DISPLAY_STATUS_CLOSED_T1 = "Closed · T1"
 DISPLAY_STATUS_CLOSED_T2 = "Closed · T2"
+DISPLAY_STATUS_CLOSED_TIMEOUT = "Closed · Timeout"
 DISPLAY_STATUS_INACTIVE  = "Inactive"
 
 
 def closed_plan_display_status(closed_reason_code, closed_reason, t1_hit_at) -> str:
-    """Closed = the plan met T1, T2 or SL. Everything else (thesis /
-    structural invalidation, max holding period, contract expiry,
+    """Closed = the plan met T1, T2 or SL, or timed out (the 2-session limit / contract expiry,
+    [2026-12-01] Closed · Timeout). Everything else (thesis / structural invalidation,
     superseded / retired, never-entered stale) is Inactive.
 
     Precedence: T2 and SL are explicit exits and win. Otherwise a plan that
@@ -439,6 +466,12 @@ def closed_plan_display_status(closed_reason_code, closed_reason, t1_hit_at) -> 
         return DISPLAY_STATUS_CLOSED_SL
     if t1_hit_at not in (None, "") and str(t1_hit_at).lower() not in ("nan", "nat", "none"):
         return DISPLAY_STATUS_CLOSED_T1
+    # [2026-12-01, SG request: recently closed = T1, T2, SL or the 2-day timeout] The time-based
+    # exits of an ENTERED plan: the 2-session limit, or the contract's own expiry. ("Expired before
+    # entry" is STALE_NO_ENTRY and stays Inactive.)
+    if code in (CLOSE_REASON_TIMEOUT, CLOSE_REASON_EXPIRY) or (
+            not code and ("max holding" in text or text.strip() == "expired")):
+        return DISPLAY_STATUS_CLOSED_TIMEOUT
     return DISPLAY_STATUS_INACTIVE
 
 
@@ -1329,6 +1362,27 @@ def _active_sibling(symbol: str, direction: str, this_key: str,
     return None
 
 
+def _close_ineligible_pre_entry(open_plans: dict, updated_plans: list, settings=DORE_OPTIONS_DEFAULTS) -> int:
+    """[2026-12-01, SG request: stocks only] End-of-cycle sweep: close every not-yet-entered INDEX plan
+    while activation_stocks_only is on. Such a plan can never enter (activation_eligibility), is not
+    shown anywhere, and -- because Stage 1 keeps reproducing an index every cycle -- would never age
+    out. Closed as STALE_NO_ENTRY with NO final-outcome record (it never traded). Entered plans are
+    never touched. Returns how many were closed."""
+    if not getattr(settings, "activation_stocks_only", True):
+        return 0
+    closed = 0
+    for key, plan in list((open_plans or {}).items()):
+        if plan.is_open() and not plan.is_active() and is_index_symbol(str(plan.symbol or "")):
+            plan.status = DoreOptionsPlanStatus.CLOSED
+            plan.closed_at = _now_iso()
+            plan.closed_reason = "Not eligible -- stocks only (index options are not activated)"
+            plan.closed_reason_code = CLOSE_REASON_STALE_NO_ENTRY
+            if all(u is not plan for u in updated_plans):
+                updated_plans.append(plan)
+            closed += 1
+    return closed
+
+
 def _one_strike_per_stock(open_plans: dict, updated_plans: list, reproduced_keys=frozenset()) -> int:
     """[2026-11-26, SG request: "multiple strikes on same stock need to be removed"] End-of-cycle
     pass over the open plans. Per (symbol, direction):
@@ -1604,6 +1658,14 @@ def enrich_trade_plans_with_persistence(
                     enriched_rows.append(row)   # still shown as a Live Scan recommendation, just not tracked
                     continue
 
+                # [2026-12-01, SG request] High-conviction stocks only: an index or a sub-bar
+                # candidate is never tracked, because pre-entry plans are no longer shown and an
+                # untracked-but-ineligible sibling would otherwise block (_blocking_open_plan) an
+                # eligible strike on the same stock. Still a Live Scan recommendation.
+                if not activation_eligibility(symbol, confidence_score)[0]:
+                    enriched_rows.append(row)
+                    continue
+
                 # [2026-09-21] Never mint a plan for a contract that has
                 # already expired. _is_expired() was previously consulted only
                 # by the not-reproduced cleanup pass at the bottom of this
@@ -1853,6 +1915,16 @@ def enrich_trade_plans_with_persistence(
                     row["blocked_reason"] = _why
                     locked.activation_blocked_reason = _why
 
+                # [2026-12-01, SG request] High-conviction stocks only, at the moment of entry too:
+                # confidence can fall after mint, and a plan carried over from before this rule can
+                # be an index or sit below the bar.
+                if in_zone:
+                    _eligible, _why_not = activation_eligibility(symbol, confidence_score)
+                    if not _eligible:
+                        in_zone = False
+                        row["blocked_reason"] = _why_not
+                        locked.activation_blocked_reason = _why_not
+
                 _cap = MAX_ACTIVE_DORE_OPTIONS_PLANS
                 if in_zone and _cap is not None and _count_active(open_now) >= _cap:
                     # [2026-10-28 review] Capacity is checked where the slot is
@@ -1862,7 +1934,9 @@ def enrich_trade_plans_with_persistence(
                     # entered trade, and the cap was never re-checked at
                     # activation (so more than MAX plans could be active).
                     weakest = _find_weakest_open_plan(open_now)   # ACTIVE plans only; `locked` is not one yet
-                    if weakest is not None and confidence_score >= weakest[1].confidence_at_entry + MATERIALLY_BETTER_MARGIN:
+                    if (getattr(DORE_OPTIONS_DEFAULTS, "active_cap_retires_weakest", False)
+                            and weakest is not None
+                            and confidence_score >= weakest[1].confidence_at_entry + MATERIALLY_BETTER_MARGIN):
                         weakest_key, weakest_plan = weakest
                         weakest_plan.status = DoreOptionsPlanStatus.CLOSED
                         weakest_plan.closed_at = _now_iso()
@@ -1876,7 +1950,9 @@ def enrich_trade_plans_with_persistence(
                         _record_dore_final_outcome(weakest_plan)
                     else:
                         in_zone = False
-                        _full = (f"Portfolio full ({_cap} active) — "
+                        _full = (f"Portfolio full ({_cap} active) — waiting for a slot to free up"
+                                 if not getattr(DORE_OPTIONS_DEFAULTS, "active_cap_retires_weakest", False) else
+                                 f"Portfolio full ({_cap} active) — "
                                  f"no materially weaker plan to replace")
                         row["blocked_reason"] = _full
                         locked.activation_blocked_reason = _full
@@ -1977,7 +2053,12 @@ def enrich_trade_plans_with_persistence(
                 # OB for its direction) simply have structural_
                 # invalidation_level == None and are completely
                 # unaffected — legacy behavior preserved exactly.
-                if (current_underlying is not None
+                # [2026-12-01, SG request: "once locked into entry, let it move to SL"] Off by default
+                # (enable_structural_invalidation_exit): an entered plan leaves through its stop,
+                # T2 or the 2-session limit. The mint-time structural invalidation LEVEL is still
+                # recorded; only the exit it used to trigger is gated.
+                if (getattr(DORE_OPTIONS_DEFAULTS, "enable_structural_invalidation_exit", False)
+                        and current_underlying is not None
                         and locked.structural_invalidation_level is not None):
                     _breached = (
                         current_underlying <= locked.structural_invalidation_level
@@ -2270,6 +2351,10 @@ def enrich_trade_plans_with_persistence(
         _one_strike_per_stock(open_now, updated_plans, seen_keys)
     except Exception:
         logger.exception("[dore_options_persistence] one-strike-per-stock pass failed (non-fatal)")
+    try:
+        _close_ineligible_pre_entry(open_now, updated_plans)
+    except Exception:
+        logger.exception("[dore_options_persistence] ineligible pre-entry sweep failed (non-fatal)")
 
     return enriched_rows, updated_plans
 
