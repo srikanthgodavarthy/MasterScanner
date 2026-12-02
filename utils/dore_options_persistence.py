@@ -254,6 +254,45 @@ def activation_eligibility(symbol, confidence, settings=DORE_OPTIONS_DEFAULTS) -
         return True, ""
 
 
+def _minutes_since(iso_ts, now=None):
+    """Wall-clock minutes since a stored ISO timestamp, or None if unparseable."""
+    if not iso_ts:
+        return None
+    try:
+        dt = datetime.fromisoformat(str(iso_ts))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return ((now or datetime.now(timezone.utc)) - dt).total_seconds() / 60.0
+    except Exception:
+        return None
+
+
+def entry_gate_violations(created_at, premium, now=None, settings=DORE_OPTIONS_DEFAULTS) -> list:
+    """[2026-12-02] Entry-quality gates, evaluated when a plan is about to ACTIVATE.
+    Returns [(code, reason, enforced), ...] -- one tuple per rule the plan breaks. `enforced`
+    False means shadow mode (log/annotate only). Rules (see DoreOptionsSettings):
+      MIN_PREMIUM  entry premium below min_entry_premium
+      MAX_WAIT     minutes since creation above max_pre_entry_wait_minutes
+    A missing/unparseable input skips that rule, and any error returns [] -- fails OPEN, like
+    activation_eligibility, so a bug here can never silence every plan."""
+    out: list = []
+    try:
+        floor = float(getattr(settings, "min_entry_premium", 0) or 0)
+        if floor > 0 and premium is not None and float(premium) < floor:
+            out.append(("MIN_PREMIUM",
+                        f"Premium {float(premium):.2f} below the minimum entry premium {floor:g}",
+                        bool(getattr(settings, "min_entry_premium_enforce", False))))
+        cap = float(getattr(settings, "max_pre_entry_wait_minutes", 0) or 0)
+        waited = _minutes_since(created_at, now) if cap > 0 else None
+        if waited is not None and waited > cap:
+            out.append(("MAX_WAIT",
+                        f"Waited {waited:.0f} min since creation (max {cap:g}) -- entry window has passed",
+                        bool(getattr(settings, "max_pre_entry_wait_enforce", False))))
+    except Exception:
+        return []
+    return out
+
+
 def is_high_conviction_entry(row, settings=DORE_OPTIONS_DEFAULTS) -> bool:
     """[2026-12-01, SG request] True for a clean, high-conviction ENTRY recommendation -- the rows
     the primary table adds beside ACTIVE plans. A row (from active_plan_rows) qualifies when ALL hold:
@@ -1925,6 +1964,19 @@ def enrich_trade_plans_with_persistence(
                         row["blocked_reason"] = _why_not
                         locked.activation_blocked_reason = _why_not
 
+                # [2026-12-02] Entry-quality gates (min premium, max pre-entry wait). Enforced
+                # rules block this activation; shadow rules only annotate it (below).
+                _shadow_viol: list = []
+                if in_zone:
+                    _viol = entry_gate_violations(locked.created_at, current_premium)
+                    _hard = [v for v in _viol if v[2]]
+                    _shadow_viol = [v for v in _viol if not v[2]]
+                    if _hard:
+                        in_zone = False
+                        _why_gate = "; ".join(v[1] for v in _hard)
+                        row["blocked_reason"] = _why_gate
+                        locked.activation_blocked_reason = _why_gate
+
                 _cap = MAX_ACTIVE_DORE_OPTIONS_PLANS
                 if in_zone and _cap is not None and _count_active(open_now) >= _cap:
                     # [2026-10-28 review] Capacity is checked where the slot is
@@ -1970,6 +2022,11 @@ def enrich_trade_plans_with_persistence(
                         else "Premium entry zone + underlying EMA9/EMA21 confirmation"
                     )
                     locked.activation_blocked_reason = ""
+                    if _shadow_viol:
+                        locked.activation_reason += " [shadow: " + ", ".join(v[0] for v in _shadow_viol) + "]"
+                        logger.info("[dore-gate shadow] %s %s %s entered despite: %s",
+                                    symbol, direction, getattr(locked, "strike", ""),
+                                    "; ".join(v[1] for v in _shadow_viol))
                     just_activated = True
                 else:
                     # Still pre-active. Keep SL/T1/T2 dynamic — refreshed
@@ -2009,6 +2066,12 @@ def enrich_trade_plans_with_persistence(
                 _age_date, _ = _lifecycle_age_start(locked)
                 _expired = _is_expired(locked.expiry, today)
                 _stale = _is_stale_by_age(_age_date, today)
+                # [2026-12-02] Enforced max pre-entry wait: a plan Stage 1 no longer reproduces
+                # and that has outlived the wait window will not be entered -- close it now
+                # instead of carrying it for MAX_DORE_OPTIONS_PLAN_AGE_DAYS sessions.
+                _wait_over = any(v[0] == "MAX_WAIT" and v[2]
+                                 for v in entry_gate_violations(locked.created_at, None))
+                _stale = _stale or _wait_over
                 if _expired or _stale:
                     if current_premium is not None:
                         locked.last_premium = current_premium
@@ -2017,8 +2080,10 @@ def enrich_trade_plans_with_persistence(
                     locked.closed_at = _now_iso()
                     locked.closed_reason = (
                         "Expired before entry" if _expired else
-                        f"Stale — never entered (open >= {MAX_DORE_OPTIONS_PLAN_AGE_DAYS} sessions, "
-                        f"no longer reproduced by Stage 1)"
+                        (f"Stale — never entered (waited past the {DORE_OPTIONS_DEFAULTS.max_pre_entry_wait_minutes:g} min "
+                         f"entry window, no longer reproduced by Stage 1)" if _wait_over else
+                         f"Stale — never entered (open >= {MAX_DORE_OPTIONS_PLAN_AGE_DAYS} sessions, "
+                         f"no longer reproduced by Stage 1)")
                     )
                     locked.closed_reason_code = CLOSE_REASON_STALE_NO_ENTRY
                     updated_plans.append(locked)

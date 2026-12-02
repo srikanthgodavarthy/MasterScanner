@@ -101,6 +101,27 @@ class DoreOptionsSettings:
     min_strike_oi:        float = 50_000
     min_total_side_oi:    float = 200_000
 
+    # ── Entry-quality gates (2026-12-02, from the 154-closed-plan review) ───
+    # Applied at the ACTIVATION moment only (utils.dore_options_persistence.
+    # entry_gate_violations); they never change what is minted or tracked.
+    # Each rule has an *_enforce switch. OFF = SHADOW: the plan still enters, but
+    # activation_reason gets a "[shadow: ...]" note and a log line, so the rule's
+    # effect can be measured on live plans before it blocks anything.
+    #
+    # min_entry_premium (Rs): plans entered below ~Rs25 won 15% (vs 42% at/above;
+    # p<0.01, same direction in both halves of the sample). Mostly a proxy for
+    # high-priced, liquid underlyings; cheap contracts are eaten by spread/noise.
+    # 0 disables.
+    min_entry_premium:           float = 25.0
+    min_entry_premium_enforce:   bool  = False
+    # max_pre_entry_wait_minutes: wall-clock minutes from plan creation to entry.
+    # Plans that entered after waiting >~1h won 16% (n=71) vs 34% for the rest
+    # (p=0.01). Blocks ENTRY only -- a still-fresh plan is not closed (it would
+    # just be re-minted with a reset clock); a not-reproduced one is closed.
+    # 0 disables.
+    max_pre_entry_wait_minutes:  float = 60.0
+    max_pre_entry_wait_enforce:  bool  = False
+
     # ── Stage 2: EMA 9/21 momentum ──────────────────────────────
     ema_fast: int = 9
     ema_slow: int = 21
