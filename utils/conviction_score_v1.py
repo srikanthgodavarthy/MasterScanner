@@ -1437,7 +1437,7 @@ SMC_CONFLICT_SWEEP_BREAK_MODIFIER_POINTS  = 2.0
 # candidate's Conviction/EQ, equivalent to lowering the tier floors on the
 # non-SMC points, so expect more candidates to clear the same floors.
 CV4_SMC_SCORING_ENABLED_DEFAULT = False
-CV4_SMC_RESCALE_WHEN_DISABLED_DEFAULT = True
+CV4_SMC_RESCALE_WHEN_DISABLED_DEFAULT = False   # [2026-12-02] rescale reverted: SMC off, thresholds back to the un-rescaled (pre-SMC) scale
 # Default of settings["smc_structural_gate_enabled"] (read by scanner_engine and by
 # _entry_quality_v4's gate_owns_failed_zone). OFF: SMC no longer caps live equity tiers.
 SMC_STRUCTURAL_GATE_ENABLED_DEFAULT = False

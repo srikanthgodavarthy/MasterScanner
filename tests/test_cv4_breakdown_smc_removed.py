@@ -18,6 +18,8 @@ from utils.scoring_core import BarResult
 SMC_ON = {"cv4_smc_scoring_enabled": True, "cv4_smc_rescale_when_disabled": False,
           "smc_structural_gate_enabled": True}
 SMC_OFF_NO_RESCALE = {"cv4_smc_scoring_enabled": False, "cv4_smc_rescale_when_disabled": False}
+# Since 2026-12-02 the rescale is opt-in; these tests cover the rescaled table explicitly.
+SMC_OFF_RESCALED = {"cv4_smc_scoring_enabled": False, "cv4_smc_rescale_when_disabled": True}
 
 
 def _by_col(settings):
@@ -36,13 +38,14 @@ def test_default_table_has_no_smc_components():
 
 def test_default_maxima_add_up_to_the_rescaled_pillar_ceilings():
     # Conviction and Entry Quality are rescaled to 0-100; rounding each label may move the sum by a point or two.
-    assert 98 <= _pillar_sum({}, "C") <= 101
-    assert 98 <= _pillar_sum({}, "E") <= 101
-    assert _pillar_sum({}, "L") <= 100          # Leadership unchanged (not rescaled)
+    assert 98 <= _pillar_sum(SMC_OFF_RESCALED, "C") <= 101
+    assert 98 <= _pillar_sum(SMC_OFF_RESCALED, "E") <= 101
+    assert _pillar_sum(SMC_OFF_RESCALED, "L") <= 100          # Leadership unchanged (not rescaled)
 
 
 def test_display_scales_only_when_rescaled():
-    sc = display_scales({})
+    sc = display_scales(SMC_OFF_RESCALED)
+    assert display_scales({}) == {}
     assert sc and all(v > 1.0 for v in sc.values())
     assert all(bud.COMPONENTS[c][0] in ("C", "E") for c in sc)
     assert display_scales(SMC_ON) == {} == display_scales(SMC_OFF_NO_RESCALE)
@@ -100,10 +103,10 @@ def test_table_renders_scaled_points_footnote_and_no_smc_labels():
            "_cv4_eq_trend": 10, "_cv4_eq_momentum": 8, "_cv4_eq_location": 8, "_cv4_eq_volume": 5,
            "_cv4_eq_extension": 8, "_cv4_eq_smc": 10}
     df = pd.DataFrame([row])
-    html_new = sc._perstock_breakdown_table(df, settings={})
+    html_new = sc._perstock_breakdown_table(df, settings=SMC_OFF_RESCALED)
     assert "SMC Entry Structure" not in html_new and "SMC Structure Confirmation" not in html_new
     assert "SMC is no longer scored" in html_new                         # footnote
-    f_cv = display_scales({})["_cv4_cv_directional"]
+    f_cv = display_scales(SMC_OFF_RESCALED)["_cv4_cv_directional"]
     assert f"+{int(round(10 * f_cv))}" in html_new                        # scaled value shown (10 -> ~12)
     html_on = sc._perstock_breakdown_table(df, settings=SMC_ON)
     assert "SMC is no longer scored" not in html_on
