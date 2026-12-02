@@ -1683,8 +1683,9 @@ def _perstock_breakdown_table(df: pd.DataFrame, dark: bool = False,
     # Components whose measured max is 0 (e.g. Conviction Volume, removed in
     # the audit) are omitted rather than shown as 0/0.
     FACTORS = _cv4_breakdown_factors(settings)
-    # [2026-11-10] SMC removed from the live scores: Conviction / Entry Quality sub-scores
-    # are shown on the same rescaled 0-100 basis as their totals (empty dict = no rescale).
+    # [2026-11-10] SMC removed from the live scores. [2026-12-02] the rescale is now off by
+    # default, so sub-scores show at raw values (empty dict = no rescale); they are shown on
+    # the rescaled 0-100 basis only when cv4_smc_rescale_when_disabled is turned on.
     _SCALES = _cv4_display_scales(settings)
 
     # Filter to columns that actually exist in this df
