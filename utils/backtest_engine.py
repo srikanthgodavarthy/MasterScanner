@@ -264,6 +264,11 @@ def generate_signals_historical(
     # Wrapped defensively exactly as the live Scanner wraps it: any
     # failure degrades to None, which compute_conviction_v4() handles
     # as its documented SMC-NEUTRAL path — never an error, never a gate.
+    # [2026-12-02] SMC removed from the scores: stamp which CV4 regime produced every
+    # row, so a trades CSV is self-describing (no guessing SMC constants afterwards).
+    # Same resolver the live Scanner and compute_conviction_v4() use -> parity.
+    from utils.conviction_score_v1 import _smc_mode as _cv4_smc_mode
+    _bt_smc_scoring, _bt_smc_rescaled = _cv4_smc_mode(settings)
     _bt_smc_states  = None
     _bt_swing_labels = None
     try:
@@ -753,6 +758,8 @@ def generate_signals_historical(
             "smc_conflict_bear_kind":     _cv1.smc_conflict_bear_kind,
             "smc_conflict_fresher_side":  _cv1.smc_conflict_fresher_side,
             "smc_structural_state":       _smc_struct_state,
+            "cv4_smc_scoring":            bool(_bt_smc_scoring),
+            "cv4_smc_rescaled":           bool(_bt_smc_rescaled and not _bt_smc_scoring),
             "exp_conflict_sb_pts":        _cv1.experimental_modifier_pts,
             "admitted_via_exp_modifier":  _exp_admit,
             "cv4_composite_experimental": _cv1.composite_experimental,
@@ -1724,6 +1731,8 @@ def simulate_trades(
             "smc_conflict_bear_kind":     sig.get("smc_conflict_bear_kind"),
             "smc_conflict_fresher_side":  sig.get("smc_conflict_fresher_side"),
             "smc_structural_state":       str(sig.get("smc_structural_state", "") or ""),
+            "cv4_smc_scoring":            bool(sig.get("cv4_smc_scoring", False)),
+            "cv4_smc_rescaled":           bool(sig.get("cv4_smc_rescaled", False)),
             "exp_conflict_sb_pts":        float(sig.get("exp_conflict_sb_pts", 0) or 0),
             "admitted_via_exp_modifier":  bool(sig.get("admitted_via_exp_modifier", False)),
             "cv4_composite_experimental": float(sig.get("cv4_composite_experimental", 0) or 0),
