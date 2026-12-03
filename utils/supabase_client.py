@@ -728,6 +728,21 @@ def load_lifecycle_transitions(limit: int = 1000) -> pd.DataFrame:
 # ─── SETUP PLANS (frozen trade levels) ───────────────────────────────────────
 
 _SETUP_PLAN_TRIGGER_COL = "locked_trigger"
+# [2026-12-03] Optional setup_plans columns: a save must keep working when code is deployed before
+# its migration has been run (TRIGGER_MIGRATION_SQL / CLOSED_PRICE_MIGRATION_SQL). The column the
+# DB error names is dropped from the rows and the write retried.
+_SETUP_PLAN_OPTIONAL_COLS = (_SETUP_PLAN_TRIGGER_COL, "closed_price")
+
+
+def _drop_missing_optional_cols(rows: list, exc: Exception):
+    """Return `rows` without the optional setup_plans columns named in `exc`, or None when the
+    error names none of them (so the caller re-raises/logs it as a genuine failure)."""
+    missing = [c for c in _SETUP_PLAN_OPTIONAL_COLS if c in str(exc)]
+    if not missing:
+        return None
+    logger.warning("setup_plans is missing column(s) %s -- run the matching migration SQL; "
+                   "retrying without them", ", ".join(missing))
+    return [{k: v for k, v in r.items() if k not in missing} for r in rows]
 
 def upsert_setup_plan(plan_dict: dict) -> bool:
     """
@@ -751,15 +766,14 @@ def upsert_setup_plan(plan_dict: dict) -> bool:
         db.upsert_rows("setup_plans", [row], conflict_cols=["setup_id"])
         return True
     except Exception as exc:
-        # [2026-11-04] locked_trigger is added by TRIGGER_MIGRATION_SQL. If the
-        # code is deployed first, retry without it so plan saves keep working.
-        if _SETUP_PLAN_TRIGGER_COL in str(exc):
-            logger.warning("setup_plans is missing column %s -- run TRIGGER_MIGRATION_SQL; "
-                           "retrying without it", _SETUP_PLAN_TRIGGER_COL)
+        # [2026-11-04 / 2026-12-03] tolerate not-yet-migrated optional columns (see above).
+        for _ in range(len(_SETUP_PLAN_OPTIONAL_COLS)):
+            stripped = _drop_missing_optional_cols([row], exc)
+            if stripped is None:
+                break
+            row = stripped[0]
             try:
-                db.upsert_rows("setup_plans",
-                               [{k: v for k, v in row.items() if k != _SETUP_PLAN_TRIGGER_COL}],
-                               conflict_cols=["setup_id"])
+                db.upsert_rows("setup_plans", [row], conflict_cols=["setup_id"])
                 return True
             except Exception as exc2:
                 exc = exc2
@@ -790,12 +804,14 @@ def upsert_setup_plans_batch(plans: list[dict]) -> bool:
         _write(clean)
         return True
     except Exception as exc:
-        # [2026-11-04] see upsert_setup_plan(): tolerate a missing locked_trigger column.
-        if _SETUP_PLAN_TRIGGER_COL in str(exc):
-            logger.warning("setup_plans is missing column %s -- run TRIGGER_MIGRATION_SQL; "
-                           "retrying without it", _SETUP_PLAN_TRIGGER_COL)
+        # [2026-11-04 / 2026-12-03] tolerate not-yet-migrated optional columns (see above).
+        for _ in range(len(_SETUP_PLAN_OPTIONAL_COLS)):
+            stripped = _drop_missing_optional_cols(clean, exc)
+            if stripped is None:
+                break
+            clean = stripped
             try:
-                _write([{k: v for k, v in r.items() if k != _SETUP_PLAN_TRIGGER_COL} for r in clean])
+                _write(clean)
                 return True
             except Exception as exc2:
                 exc = exc2
@@ -840,6 +856,7 @@ def _setup_plan_from_row(row: dict) -> "object":
         activated_at              = str(row.get("activated_at", "") or ""),
         t1_hit_at                  = str(row.get("t1_hit_at", "") or ""),
         closed_at                 = str(row.get("closed_at", "") or ""),
+        closed_price              = float(row.get("closed_price", 0) or 0),
         invalidation_reason      = row.get("invalidation_reason",    "") or "",
         invalidated_date          = str(row.get("invalidated_date",   "") or ""),
         source                    = row.get("source") or "LS",
@@ -972,7 +989,8 @@ def load_setup_plan(symbol: str) -> "Optional[object]":
         return None
 
 
-def close_setup_plan_manually(setup_id: str, reason: str = "Manual exit") -> bool:
+def close_setup_plan_manually(setup_id: str, reason: str = "Manual exit",
+                              price: "float | None" = None) -> bool:
     """
     Persist a manual trade exit from the 'Active Plans' dashboard.
     """
@@ -986,7 +1004,7 @@ def close_setup_plan_manually(setup_id: str, reason: str = "Manual exit") -> boo
         if not rows:
             return False
         plan = _setup_plan_from_row(rows[0])
-        if not close_plan_manually(plan, reason=reason):
+        if not close_plan_manually(plan, reason=reason, price=price):
             return False
         return upsert_setup_plan(plan.to_db_dict())
     except Exception as exc:
@@ -2305,6 +2323,7 @@ CREATE TABLE IF NOT EXISTS setup_plans (
     activated_at               timestamptz,
     t1_hit_at                   timestamptz,
     closed_at                  timestamptz,
+    closed_price               numeric(12,2),
 
     invalidation_reason      text        NOT NULL DEFAULT '',
     invalidated_date           date,
@@ -2738,6 +2757,22 @@ ALTER TABLE setup_plans ADD COLUMN IF NOT EXISTS locked_norm_score integer NOT N
 # retry without the column if it is missing. Until it is run, triggers are not
 # saved and the table falls back to the live scan row's read. Existing rows
 # read back '' (DEFAULT); there is no backfill.
+# [2026-12-03, SG request] Price a plan was closed at (see SetupPlan.closed_price for exactly when
+# it is set). OPTIONAL to run first: upsert_setup_plan(s_batch) retry without the column if it is
+# missing, so closed prices simply aren't saved until this is run. The backfill UPDATE below only
+# fills rows whose exit price is printed in status_reason ("Stop hit at X", "Stopped out on
+# remainder at X", "Final target T2 hit at X"); max-holding auto-closes did not store a price and
+# stay NULL. Idempotent (only touches rows where closed_price IS NULL).
+CLOSED_PRICE_MIGRATION_SQL = """
+ALTER TABLE setup_plans ADD COLUMN IF NOT EXISTS closed_price numeric(12,2);
+
+UPDATE setup_plans
+   SET closed_price = substring(status_reason from '(?:Stop hit at|Stopped out on remainder at|Final target T2 hit at) ([0-9]+(?:\\.[0-9]+)?)')::numeric
+ WHERE closed_price IS NULL
+   AND status = 'CLOSED'
+   AND status_reason ~ '^(Stop hit at|Stopped out on remainder at|Final target T2 hit at) [0-9]';
+"""
+
 TRIGGER_MIGRATION_SQL = """
 ALTER TABLE setup_plans ADD COLUMN IF NOT EXISTS locked_trigger text NOT NULL DEFAULT '';
 """

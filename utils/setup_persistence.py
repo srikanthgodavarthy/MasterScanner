@@ -276,6 +276,13 @@ class SetupPlan:
     activated_at:             str   = ""    # ISO timestamp, set on WAITING → ACTIVE
     t1_hit_at:                 str   = ""    # ISO timestamp, set on ACTIVE → T1_HIT
     closed_at:                str   = ""    # ISO timestamp, set on → CLOSED / EXPIRED
+    # [2026-12-03, SG request] Price the position was closed at (0.0 = not recorded -> NULL in
+    # the DB). Set only for plans that were actually entered: stop / T2 closes record the bar
+    # price that tripped the level (bar LOW for a stop, bar HIGH for a target -- same number as
+    # in status_reason), max-holding auto-closes record the scan price. Never set for plans that
+    # closed/expired before entry, for the price-less age sweep, or for a manual exit unless the
+    # caller supplies a price.
+    closed_price:             float = 0.0
 
     # Deprecated aliases — kept so older UI/DB code paths keep working
     invalidation_reason:      str   = ""
@@ -421,6 +428,7 @@ class SetupPlan:
             "activated_at":           self.activated_at or None,
             "t1_hit_at":              self.t1_hit_at or None,
             "closed_at":              self.closed_at or None,
+            "closed_price":           self.closed_price or None,
             # deprecated aliases, kept for old dashboards / queries
             "invalidation_reason":    self.invalidation_reason,
             "invalidated_date":       self.invalidated_date or None,
@@ -656,6 +664,7 @@ def _advance_lifecycle_step(
             reason = f"Stop hit at {cross.trigger_price:.2f}"
             plan.status, plan.status_reason = SetupPlanStatus.CLOSED, reason
             plan.closed_at = today_str
+            plan.closed_price = float(cross.trigger_price)
             return True, reason
         if cross.triggered and cross.label == "T1":
             reason = f"T1 hit at {cross.trigger_price:.2f}"
@@ -673,6 +682,7 @@ def _advance_lifecycle_step(
             reason = f"Auto-closed after {days}d — max holding period reached (SL/T1 not hit)"
             plan.status, plan.status_reason = SetupPlanStatus.CLOSED, reason
             plan.closed_at = today_str
+            plan.closed_price = price if price > 0 else 0.0
             return True, reason
         return False, ""
 
@@ -685,11 +695,13 @@ def _advance_lifecycle_step(
             reason = f"Stopped out on remainder at {cross.trigger_price:.2f}"
             plan.status, plan.status_reason = SetupPlanStatus.CLOSED, reason
             plan.closed_at = today_str
+            plan.closed_price = float(cross.trigger_price)
             return True, reason
         if cross.triggered and cross.label == "T2":
             reason = f"Final target T2 hit at {cross.trigger_price:.2f}"
             plan.status, plan.status_reason = SetupPlanStatus.CLOSED, reason
             plan.closed_at = today_str
+            plan.closed_price = float(cross.trigger_price)
             return True, reason
         # 2026-07-30: same age-out as the ACTIVE branch above, for the
         # trailing remainder after T1 — otherwise a plan that hit T1 but
@@ -699,6 +711,7 @@ def _advance_lifecycle_step(
             reason = f"Auto-closed after {days}d — max holding period reached (T2/SL not hit on remainder)"
             plan.status, plan.status_reason = SetupPlanStatus.CLOSED, reason
             plan.closed_at = today_str
+            plan.closed_price = price if price > 0 else 0.0
             return True, reason
         return False, ""
 
@@ -878,7 +891,8 @@ def _record_live_scanner_final_outcome(plan: "SetupPlan", reason: str) -> None:
         logger.exception("[setup_persistence] record_final_outcome failed for setup_id=%s", plan.setup_id)
 
 
-def close_plan_manually(plan: "SetupPlan", reason: str = "Manual exit") -> bool:
+def close_plan_manually(plan: "SetupPlan", reason: str = "Manual exit",
+                        price: "float | None" = None) -> bool:
     """
     Manual exit hook for the UI ('Close Trade' button on the Active
     Plans dashboard). Works from ACTIVE or T1_HIT only — WAITING plans
@@ -890,6 +904,12 @@ def close_plan_manually(plan: "SetupPlan", reason: str = "Manual exit") -> bool:
     plan.status        = SetupPlanStatus.CLOSED
     plan.status_reason = reason
     plan.closed_at      = _now_iso()
+    try:
+        # [2026-12-03] optional exit price; absent/invalid -> left unrecorded (NULL), never guessed
+        if price is not None and float(price) > 0:
+            plan.closed_price = float(price)
+    except (TypeError, ValueError):
+        pass
     plan.invalidation_reason = reason
     plan.invalidated_date     = plan.closed_at[:10]
     _record_live_scanner_final_outcome(plan, reason or "Manual exit")
