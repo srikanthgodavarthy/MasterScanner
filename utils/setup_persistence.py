@@ -593,6 +593,42 @@ def _trade_plan_label(plan: "SetupPlan") -> str:
 #  whole point of the separation.
 # ══════════════════════════════════════════════════════════════════
 
+# ══════════════════════════════════════════════════════════════════
+#  CV4 COMPOSITE ACTIVATION FLOOR
+# ══════════════════════════════════════════════════════════════════
+# [2026-12-03, SG request] A WAITING plan may only turn ACTIVE (entry triggered) when its CV4
+# composite -- the mean of the three pillar scores frozen at mint, (Leadership + Conviction +
+# Entry Quality) / 3, unrounded -- is at least this value. Below it the plan stays WAITING: it can
+# still be stopped out before entry or expire exactly as before, it just never becomes a trade.
+# 0 disables the gate. Applies ONLY at WAITING -> ACTIVE: plans that are already ACTIVE / T1_HIT
+# are never touched, and nothing about minting or the Recommendation changes.
+#
+# Plans with NO CV4 scores recorded (all three locked pillars 0 -- MOM-source plans and legacy
+# rows minted before the scores were stored) are exempt: there is no composite to test, and
+# treating "unknown" as 0 would silently block them forever.
+MIN_CV4_COMPOSITE_TO_ACTIVATE = 60.0
+
+
+def cv4_composite_locked(plan: "SetupPlan") -> "float | None":
+    """Mean of the plan's three locked CV4 pillar scores (unrounded), or None when none were
+    recorded."""
+    ls = float(plan.locked_leadership or 0)
+    cv = float(plan.locked_conviction or 0)
+    eq = float(plan.locked_entry_quality or 0)
+    if not (ls or cv or eq):
+        return None
+    return (ls + cv + eq) / 3.0
+
+
+def activation_allowed(plan: "SetupPlan") -> bool:
+    """True when `plan` may move WAITING -> ACTIVE under MIN_CV4_COMPOSITE_TO_ACTIVATE."""
+    floor = float(MIN_CV4_COMPOSITE_TO_ACTIVATE or 0)
+    if floor <= 0:
+        return True
+    comp = cv4_composite_locked(plan)
+    return comp is None or comp >= floor
+
+
 def _advance_lifecycle_step(
     plan: "SetupPlan",
     price: float,
@@ -640,7 +676,9 @@ def _advance_lifecycle_step(
             plan.status, plan.status_reason = SetupPlanStatus.CLOSED, reason
             plan.closed_at = today_str
             return True, reason
-        if cross.triggered and cross.label == "ENTRY":
+        # [2026-12-03, SG request] CV4 composite floor: an entry cross below the floor does NOT
+        # activate the plan -- it stays WAITING (stop-before-entry and expiry below still apply).
+        if cross.triggered and cross.label == "ENTRY" and activation_allowed(plan):
             reason = f"Entry triggered at {cross.trigger_price:.2f}"
             plan.status, plan.status_reason = SetupPlanStatus.ACTIVE, reason
             # [2026-11-04, SG request] Full UTC timestamp, not today_str: the
