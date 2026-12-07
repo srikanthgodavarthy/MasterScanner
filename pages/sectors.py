@@ -133,6 +133,13 @@ table.sr-se-table th { text-align:center; color:#8b949e; font-weight:600; font-s
 table.sr-se-table th:first-child { text-align:left; }
 table.sr-se-table td.sr-se-cell { text-align:center; font-weight:700; border-radius:6px;
                                    padding:10px 6px; color:#0a0e1a; }
+table.sr-act-table th:nth-child(n), table.sr-act-table td:nth-child(n) { text-align:left; }
+table.sr-act-table th:nth-child(2), table.sr-act-table th:nth-child(3), table.sr-act-table th:nth-child(4),
+table.sr-act-table th:nth-child(5), table.sr-act-table td:nth-child(2), table.sr-act-table td:nth-child(3),
+table.sr-act-table td:nth-child(4), table.sr-act-table td:nth-child(5) { text-align:right; font-variant-numeric:tabular-nums; }
+.sr-chip { display:inline-block; border:1px solid; border-radius:6px; padding:3px 8px; margin:2px 6px 2px 0; font-size:0.72rem; }
+.sr-chip-badge { font-size:0.58rem; font-weight:700; border:1px solid; border-radius:3px; padding:0 4px; }
+.sr-chip-sub { font-size:0.62rem; color:#8b949e; }
 </style>
 """
 
@@ -187,6 +194,12 @@ def _sector_rotation_analysis_section(df_aug: pd.DataFrame, sector_stats: pd.Dat
                  '<div style="font-size:0.78rem;color:#8b949e;margin-bottom:4px;">'
                  'Identify where money is moving and which sectors offer the best opportunities</div>',
                  unsafe_allow_html=True)
+
+    # ── Executable / Actionable board (L · C · EQ) ─────────────────
+    from utils.sector_actionable import build_sector_actionable, sector_actionable_html
+    _board_html = sector_actionable_html(build_sector_actionable(df_aug))
+    if _board_html:
+        st.markdown(_board_html, unsafe_allow_html=True)
 
     # ── main dashboard table + right column ────────────────────────
     col_left, col_right = st.columns([1.6, 1])
