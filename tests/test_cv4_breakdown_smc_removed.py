@@ -45,7 +45,7 @@ def test_default_maxima_add_up_to_the_rescaled_pillar_ceilings():
 
 def test_display_scales_only_when_rescaled():
     sc = display_scales(SMC_OFF_RESCALED)
-    assert display_scales({}) == {}
+    assert display_scales({}) == sc                      # rescaled is the default since 2026-12-07
     assert sc and all(v > 1.0 for v in sc.values())
     assert all(bud.COMPONENTS[c][0] in ("C", "E") for c in sc)
     assert display_scales(SMC_ON) == {} == display_scales(SMC_OFF_NO_RESCALE)

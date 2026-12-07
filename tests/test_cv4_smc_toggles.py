@@ -41,8 +41,8 @@ OFF = {"cv4_smc_scoring_enabled": False, "cv4_smc_rescale_when_disabled": False,
        "smc_structural_gate_enabled": True}                                # pure ablation
 OFF_RS = {"cv4_smc_scoring_enabled": False, "cv4_smc_rescale_when_disabled": True,
           "smc_structural_gate_enabled": True}
-# What an absent key means since 2026-12-02: SMC off, NOT rescaled (pre-SMC scale), gate off.
-NEW_DEFAULT = {"cv4_smc_scoring_enabled": False, "cv4_smc_rescale_when_disabled": False,
+# What an absent key means since 2026-12-07: SMC off, rescaled to the achievable 0-100 scale, gate off.
+NEW_DEFAULT = {"cv4_smc_scoring_enabled": False, "cv4_smc_rescale_when_disabled": True,
                "smc_structural_gate_enabled": False}
 
 
@@ -78,18 +78,20 @@ def _others_eq(subs: dict) -> int:
 
 
 # ── defaults ────────────────────────────────────────────────────────────
-def test_default_constants_are_smc_off_and_not_rescaled():
-    """[2026-12-02] SMC off, rescale reverted: thresholds apply on the pre-SMC (un-rescaled) scale."""
+def test_default_constants_are_smc_off_and_rescaled():
+    """[2026-12-07] SMC off, rescale restored: pillars are normalised to their achievable max, so the
+    0-100 tier floors stay reachable (the 2026-12-02 un-rescaled default left Actionable ~1/week and
+    Execute/Elite unreachable). Flipping either default back must be a deliberate, test-changing act."""
     assert cv.CV4_SMC_SCORING_ENABLED_DEFAULT is False
-    assert cv.CV4_SMC_RESCALE_WHEN_DISABLED_DEFAULT is False
-    assert cv._smc_mode(None) == (False, False) == cv._smc_mode({})
+    assert cv.CV4_SMC_RESCALE_WHEN_DISABLED_DEFAULT is True
+    assert cv._smc_mode(None) == (False, True) == cv._smc_mode({})
 
 
 @pytest.mark.parametrize("smc", [None, "bull"])
 def test_absent_key_equals_explicit_new_defaults(smc):
     r, s = _strong_bar(), (None if smc is None else _bull_smc())
-    assert cv._conviction_v4(r, smc_state=s) == cv._conviction_v4(r, smc_state=s, settings=OFF)
-    assert cv._entry_quality_v4(r, smc_state=s) == cv._entry_quality_v4(r, smc_state=s, settings=OFF)
+    assert cv._conviction_v4(r, smc_state=s) == cv._conviction_v4(r, smc_state=s, settings=OFF_RS)
+    assert cv._entry_quality_v4(r, smc_state=s) == cv._entry_quality_v4(r, smc_state=s, settings=OFF_RS)
     assert cv._conviction_v4(r, smc_state=s) == cv._conviction_v4(r, smc_state=s, settings={})
     assert cv._conviction_v4(r, smc_state=s) == cv._conviction_v4(r, smc_state=s, settings=None)
 
@@ -272,7 +274,7 @@ def test_compute_conviction_v4_records_mode_and_leaves_leadership_alone():
     assert off.leadership == on.leadership == rs.leadership      # Leadership untouched
     assert off.conviction < on.conviction and off.entry_quality < on.entry_quality   # SMC contributed here
     assert rs.conviction > off.conviction and rs.entry_quality > off.entry_quality
-    assert cv.compute_conviction_v4(r, settings={"unrelated": 1}, **kw) == off     # absent keys = defaults (off, no rescale)
+    assert cv.compute_conviction_v4(r, settings={"unrelated": 1}, **kw) == rs      # absent keys = defaults (off + rescale)
 
 
 # ── end-to-end through score_stock ─────────────────────────────────────

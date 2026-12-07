@@ -64,24 +64,25 @@ def run(monkeypatch):
     return _run
 
 
-def test_default_rows_are_stamped_smc_off_not_rescaled(run):
+def test_default_rows_are_stamped_smc_off_and_rescaled(run):
     sig = run()
     assert len(sig) == 1
     assert sig["cv4_smc_scoring"].iloc[0] == False      # noqa: E712
-    assert sig["cv4_smc_rescaled"].iloc[0] == False     # noqa: E712
+    assert sig["cv4_smc_rescaled"].iloc[0] == True      # noqa: E712  (default since 2026-12-07)
 
 
 def test_default_scores_carry_no_smc_points(run):
     sig = run()
     assert int(sig["eq_smc_entry_structure"].iloc[0]) == 0
-    assert sig["entry_quality_score"].iloc[0] <= 75     # un-rescaled EQ ceiling without SMC
 
 
-def test_rescale_is_opt_in_and_stamped(run):
-    sig = run({"cv4_smc_rescale_when_disabled": True})
+def test_opting_out_of_the_rescale_is_stamped_and_stays_on_native_scale(run):
+    sig = run({"cv4_smc_rescale_when_disabled": False})
     assert sig["cv4_smc_scoring"].iloc[0] == False      # noqa: E712
-    assert sig["cv4_smc_rescaled"].iloc[0] == True      # noqa: E712
+    assert sig["cv4_smc_rescaled"].iloc[0] == False     # noqa: E712
     assert int(sig["eq_smc_entry_structure"].iloc[0]) == 0
+    assert sig["entry_quality_score"].iloc[0] <= 75     # un-rescaled EQ ceiling without SMC
+    assert sig["entry_quality_score"].iloc[0] <= run()["entry_quality_score"].iloc[0]
 
 
 def test_smc_scoring_opt_in_is_stamped(run):

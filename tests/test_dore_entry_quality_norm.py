@@ -18,16 +18,20 @@ from utils.dore_options_engine import MasterScannerSignal, OptionTradePlan, comp
 from utils.dore_options_scan import _shortlist_score, SHORTLIST_DEFAULTS
 
 
+UNRESCALED = {"cv4_smc_scoring_enabled": False, "cv4_smc_rescale_when_disabled": False}
+
+
 def test_scale_is_100_over_75_only_when_smc_off_and_unrescaled():
-    assert cv.entry_quality_norm_scale({}) == pytest.approx(100 / 75)
-    assert cv.entry_quality_norm_scale(None) == pytest.approx(100 / 75)
+    assert cv.entry_quality_norm_scale(UNRESCALED) == pytest.approx(100 / 75)
+    assert cv.entry_quality_norm_scale({}) == 1.0           # default is rescaled -> already normalised
+    assert cv.entry_quality_norm_scale(None) == 1.0
     assert cv.entry_quality_norm_scale({"cv4_smc_rescale_when_disabled": True}) == 1.0
     assert cv.entry_quality_norm_scale({"cv4_smc_scoring_enabled": True}) == 1.0
 
 
 def test_scale_matches_the_scorers_own_rescale_constant():
     assert cv.EQ_NON_SMC_MAX == 75
-    assert cv.entry_quality_norm_scale({}) * cv.EQ_NON_SMC_MAX == pytest.approx(100.0)
+    assert cv.entry_quality_norm_scale(UNRESCALED) * cv.EQ_NON_SMC_MAX == pytest.approx(100.0)
 
 
 def _row(price, **extra):
@@ -72,7 +76,7 @@ def _conf(row):
 
 def test_unrescaled_scanner_with_norm_gives_same_confidence_as_the_rescaled_scanner():
     eq_raw = 66
-    eq_norm = int(round(eq_raw * cv.entry_quality_norm_scale({})))            # 88
+    eq_norm = int(round(eq_raw * cv.entry_quality_norm_scale(UNRESCALED)))    # 88
     rescaled_era = _conf(_row(100, CV1_EntryQuality=eq_norm))                 # what DORE saw before the revert
     now_with_fix = _conf(_row(100, CV1_EntryQuality=eq_raw, CV1_EntryQuality_Norm=eq_norm))
     now_without = _conf(_row(100, CV1_EntryQuality=eq_raw))                   # the regression
@@ -93,6 +97,7 @@ def test_scanner_emits_the_normalised_column_next_to_the_raw_one():
     nifty, _, bank = _market()
     row = se.score_stock(bank, nifty["close"], symbol="BANKNIFTY", bypass_prescreen=True)
     assert row and "CV1_EntryQuality_Norm" in row
-    raw, norm = float(row["CV1_EntryQuality"]), float(row["CV1_EntryQuality_Norm"])
-    assert norm == min(100, round(raw * 100 / 75))
-    assert norm >= raw
+    assert float(row["CV1_EntryQuality_Norm"]) == float(row["CV1_EntryQuality"])      # default: already rescaled
+    un = se.score_stock(bank, nifty["close"], symbol="BANKNIFTY", bypass_prescreen=True, settings=dict(UNRESCALED))
+    raw, norm = float(un["CV1_EntryQuality"]), float(un["CV1_EntryQuality_Norm"])
+    assert norm == min(100, round(raw * 100 / 75)) and norm >= raw
