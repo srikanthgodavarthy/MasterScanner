@@ -26,6 +26,9 @@ PROXIES, NOT LIVE FEEDS — same honesty convention as sector_map.py:
 
 from __future__ import annotations
 
+import math
+
+import numpy as np
 import pandas as pd
 
 from utils.sector_map import get_sector
@@ -506,3 +509,154 @@ def compute_sector_flow(today_stats: pd.DataFrame, top_n: int = 3) -> dict:
     inflow = ordered.head(top_n)[["Sector", "NetInflowCr"]].values.tolist()
     outflow = ordered.tail(top_n).sort_values("NetInflowCr")[["Sector", "NetInflowCr"]].values.tolist()
     return {"inflow": inflow, "outflow": outflow, "net": round(float(today_stats["NetInflowCr"].sum()), 1)}
+
+
+# ── Relative Rotation Graph (RRG) ─────────────────────────────────────
+# JdK-INSPIRED PROXY, not the licensed RRG feed and not a live sectoral
+# index: each sector is a synthetic equal-weighted composite of its
+# constituents' daily returns (compounded to a 100-based index), divided by
+# Nifty 50, smoothed, then z-score normalised around 100:
+#   RS-Ratio    = 100 + rolling z-score of smoothed relative strength
+#   RS-Momentum = 100 + rolling z-score of the smoothed RS's rate of change
+# Reuses the same RAM-cached helpers as compute_stockedge_breadth()
+# (history_store.get_live_history_cached + scanner_engine.fetch_nifty), so the
+# common case adds no network fetch.
+_RRG_COLUMNS = ["Sector", "RsRatio", "RsMomentum", "Quadrant", "PrevQuadrant",
+                "Distance", "HeadingDeg", "StockCount", "Trail"]
+_RRG_QUADRANT_ORDER = ("Leading", "Weakening", "Lagging", "Improving")
+
+
+def _normalize_date_index(series: pd.Series) -> pd.Series:
+    """Index -> naive midnight timestamps; NaT/NaN dropped, duplicate dates keep
+    the last value, sorted ascending."""
+    if series is None:
+        return pd.Series(dtype=float)
+    s = series.copy()
+    idx = pd.to_datetime(s.index, errors="coerce")
+    if getattr(idx, "tz", None) is not None:
+        idx = idx.tz_localize(None)
+    s.index = idx.normalize()
+    s = s[~s.index.isna()].dropna()
+    return s[~s.index.duplicated(keep="last")].sort_index()
+
+
+def _rrg_quadrant(rs_ratio: float, rs_momentum: float) -> str:
+    if rs_ratio >= 100.0:
+        return "Leading" if rs_momentum >= 100.0 else "Weakening"
+    return "Improving" if rs_momentum >= 100.0 else "Lagging"
+
+
+def _build_equal_weight_sector_index(history: dict, symbols: list[str],
+                                      index_dates: pd.DatetimeIndex) -> "pd.Series | None":
+    """Equal-weighted composite: mean daily return across symbols (series with
+    < 10 bars skipped), compounded to a 100-based index on `index_dates`. A date
+    with no constituent return counts as a flat day."""
+    rets = []
+    for sym in symbols:
+        closes = _stock_close_series(history, sym)
+        if closes is None:
+            continue
+        closes = _normalize_date_index(closes)
+        if len(closes) < 10:
+            continue
+        rets.append(closes.pct_change().reindex(index_dates))
+    if not rets:
+        return None
+    mean_ret = pd.concat(rets, axis=1).mean(axis=1, skipna=True).fillna(0.0)
+    return (1.0 + mean_ret).cumprod() * 100.0
+
+
+def _zscore_centered(s: pd.Series, window: int) -> pd.Series:
+    sd = s.rolling(window, min_periods=window).std(ddof=0).replace(0.0, np.nan)
+    return 100.0 + (s - s.rolling(window, min_periods=window).mean()) / sd
+
+
+def compute_sector_rrg(df_aug: pd.DataFrame, symbol_col: str = "Stock", timeframe: str = "W",
+                        trail_len: int = 5, rs_window: "int | None" = None,
+                        mom_window: "int | None" = None, source: str = "yfinance",
+                        history: "dict | None" = None, nifty: "pd.Series | None" = None) -> pd.DataFrame:
+    """One row per sector: Sector, RsRatio, RsMomentum (latest point), Quadrant,
+    PrevQuadrant (quadrant one point earlier), Distance (from 100,100),
+    HeadingDeg (direction of the last segment, 0 = east / +RS-Ratio, 90 = north /
+    +RS-Momentum, counter-clockwise, 0-360), StockCount, Trail (oldest -> newest
+    list of {"date","rs_ratio","rs_momentum"}). Sorted Leading, Weakening, Lagging,
+    Improving, then Distance descending. Empty frame (exact columns) on empty
+    input or insufficient history."""
+    empty = pd.DataFrame(columns=_RRG_COLUMNS)
+    tf = "D" if str(timeframe).upper().startswith("D") else "W"
+    trail_len = max(2, int(trail_len))
+    rs_w = int(rs_window) if rs_window else (10 if tf == "W" else 20)
+    mom_w = int(mom_window) if mom_window else 10
+    smooth_span = 3 if tf == "W" else 5
+    roc_step = 1 if tf == "W" else 5
+
+    if df_aug is None or df_aug.empty or symbol_col not in df_aug.columns:
+        return empty
+    work = df_aug.copy()
+    work["_sector"] = work[symbol_col].astype(str).map(get_sector)
+    symbols = work[symbol_col].astype(str).unique().tolist()
+
+    if history is None:
+        try:
+            from utils.history_store import get_live_history_cached
+            history = get_live_history_cached(symbols, years=1.0, source=source)
+        except Exception:
+            history = {}
+    if not history:
+        return empty
+    if nifty is None:
+        try:
+            from utils.scanner_engine import fetch_nifty
+            nifty = fetch_nifty(period="1y", source=source)
+        except Exception:
+            nifty = None
+    if isinstance(nifty, pd.DataFrame):
+        col = next((c for c in ("close", "Close") if c in nifty.columns), None)
+        nifty = nifty[col] if col else None
+    if nifty is None or len(nifty) == 0:
+        return empty
+    bench = _normalize_date_index(pd.Series(nifty))
+    if len(bench) < 2:
+        return empty
+    bench_tf = bench.resample("W-FRI").last().dropna() if tf == "W" else bench
+
+    rows = []
+    for sector, grp in work.groupby("_sector"):
+        syms = grp[symbol_col].astype(str).tolist()
+        idx = _build_equal_weight_sector_index(history, syms, bench.index)
+        if idx is None:
+            continue
+        n_used = sum(1 for sym in syms
+                     if (c := _stock_close_series(history, sym)) is not None
+                     and len(_normalize_date_index(c)) >= 10)
+        sec_tf = idx.resample("W-FRI").last().dropna() if tf == "W" else idx
+        common = sec_tf.index.intersection(bench_tf.index)
+        if len(common) < 2:
+            continue
+        rs_smooth = (100.0 * (sec_tf.loc[common] / bench_tf.loc[common])
+                     ).ewm(span=smooth_span, adjust=False).mean()
+        rs_ratio = _zscore_centered(rs_smooth, rs_w)
+        rs_mom = _zscore_centered(rs_smooth.pct_change(roc_step), mom_w)
+        pts = (pd.DataFrame({"rr": rs_ratio, "rm": rs_mom})
+               .replace([np.inf, -np.inf], np.nan).dropna().tail(trail_len))
+        if len(pts) < 2:
+            continue
+        trail = [{"date": d.strftime("%Y-%m-%d"), "rs_ratio": round(float(r.rr), 3),
+                  "rs_momentum": round(float(r.rm), 3)} for d, r in pts.iterrows()]
+        last, prev = trail[-1], trail[-2]
+        dx, dy = last["rs_ratio"] - prev["rs_ratio"], last["rs_momentum"] - prev["rs_momentum"]
+        rows.append({
+            "Sector": str(sector),
+            "RsRatio": round(last["rs_ratio"], 2), "RsMomentum": round(last["rs_momentum"], 2),
+            "Quadrant": _rrg_quadrant(last["rs_ratio"], last["rs_momentum"]),
+            "PrevQuadrant": _rrg_quadrant(prev["rs_ratio"], prev["rs_momentum"]),
+            "Distance": round(math.hypot(last["rs_ratio"] - 100.0, last["rs_momentum"] - 100.0), 2),
+            "HeadingDeg": round(math.degrees(math.atan2(dy, dx)) % 360.0, 1),
+            "StockCount": int(n_used), "Trail": trail,
+        })
+    if not rows:
+        return empty
+    out = pd.DataFrame(rows, columns=_RRG_COLUMNS)
+    out["_q"] = out["Quadrant"].map({q: i for i, q in enumerate(_RRG_QUADRANT_ORDER)})
+    return (out.sort_values(["_q", "Distance"], ascending=[True, False])
+            .drop(columns="_q").reset_index(drop=True))

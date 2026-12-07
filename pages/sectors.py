@@ -27,6 +27,7 @@ there — no double-fetch when both pages are visited in the same session.
 import logging
 
 import pandas as pd
+import plotly.graph_objects as go
 import streamlit as st
 
 from utils.time_utils import now_ist as _now_ist, today_ist, IST as _IST
@@ -57,6 +58,14 @@ _SR_ACTION_STYLE = {
     "WATCH":      "#58a6ff",
     "REDUCE":     "#f0883e",
     "EXIT":       "#f85149",
+}
+
+_RRG_QUADRANT_STYLE = {
+    # colour, background tint, corner label
+    "Leading":   {"color": "#3fb950", "fill": "rgba(63,185,80,0.07)",   "label": "LEADING"},
+    "Weakening": {"color": "#d29922", "fill": "rgba(210,153,34,0.07)",  "label": "WEAKENING"},
+    "Lagging":   {"color": "#f85149", "fill": "rgba(248,81,73,0.07)",   "label": "LAGGING"},
+    "Improving": {"color": "#58a6ff", "fill": "rgba(88,166,255,0.07)",  "label": "IMPROVING"},
 }
 
 _SR_CSS = """
@@ -170,6 +179,120 @@ def _se_cell_html(pct) -> str:
     return f'<td class="sr-se-cell" style="background:{color}">{txt}</td>'
 
 
+def _build_rrg_figure(rrg_df: pd.DataFrame, selected_sectors: list[str] | None = None) -> go.Figure:
+    """Relative Rotation Graph: one trail per sector around the (100, 100)
+    crosshair. x = RS-Ratio, y = RS-Momentum (see utils.sector_rotation.
+    compute_sector_rrg — a JdK-inspired proxy, not the licensed RRG feed)."""
+    fig = go.Figure()
+    df = rrg_df if rrg_df is not None else pd.DataFrame()
+    if selected_sectors:
+        df = df[df["Sector"].isin(selected_sectors)]
+
+    devs = [0.0]
+    for trail in df["Trail"] if not df.empty else []:
+        for pt in trail:
+            devs += [abs(pt["rs_ratio"] - 100.0), abs(pt["rs_momentum"] - 100.0)]
+    half = max(3.0, max(devs) * 1.15 + 0.5)          # symmetric around (100, 100)
+    lo, hi = 100.0 - half, 100.0 + half
+
+    for q, st_ in _RRG_QUADRANT_STYLE.items():
+        x0, x1 = (100.0, hi) if q in ("Leading", "Weakening") else (lo, 100.0)
+        y0, y1 = (100.0, hi) if q in ("Leading", "Improving") else (lo, 100.0)
+        fig.add_shape(type="rect", x0=x0, x1=x1, y0=y0, y1=y1, fillcolor=st_["fill"],
+                      line={"width": 0}, layer="below")
+        fig.add_annotation(x=(hi - 0.02 * half) if x1 == hi else (lo + 0.02 * half),
+                           y=(hi - 0.03 * half) if y1 == hi else (lo + 0.03 * half),
+                           text=st_["label"], showarrow=False, font={"color": st_["color"], "size": 11},
+                           xanchor="right" if x1 == hi else "left",
+                           yanchor="top" if y1 == hi else "bottom")
+    fig.add_hline(y=100.0, line={"color": "#3a4660", "dash": "dash", "width": 1})
+    fig.add_vline(x=100.0, line={"color": "#3a4660", "dash": "dash", "width": 1})
+
+    for _, r in df.iterrows():
+        trail = r["Trail"]
+        xs = [p["rs_ratio"] for p in trail]
+        ys = [p["rs_momentum"] for p in trail]
+        color = _RRG_QUADRANT_STYLE.get(r["Quadrant"], {"color": "#8b949e"})["color"]
+        hover = [
+            f"<b>{r['Sector']}</b><br>{r['PrevQuadrant']} → {r['Quadrant']}<br>"
+            f"RS-Ratio: {p['rs_ratio']:.2f}<br>RS-Momentum: {p['rs_momentum']:.2f}<br>"
+            f"Stocks: {int(r['StockCount'])}<br>{p['date']}"
+            for p in trail
+        ]
+        fig.add_trace(go.Scatter(x=xs, y=ys, mode="lines+markers", name=r["Sector"], legendgroup=r["Sector"],
+                                 line={"color": color, "width": 1.5}, marker={"size": 5, "color": color},
+                                 opacity=0.7, text=hover, hoverinfo="text", showlegend=False))
+        if len(trail) >= 2:   # arrowhead on the final segment, pointing along its direction
+            fig.add_trace(go.Scatter(x=xs[-2:], y=ys[-2:], mode="markers", legendgroup=r["Sector"],
+                                     marker={"symbol": "arrow", "size": [0, 13], "color": color,
+                                             "angleref": "previous"},
+                                     hoverinfo="skip", showlegend=False))
+        fig.add_trace(go.Scatter(x=[xs[-1]], y=[ys[-1]], mode="markers+text", legendgroup=r["Sector"],
+                                 marker={"size": 9, "color": color, "line": {"color": "#0a0e1a", "width": 1}},
+                                 text=[r["Sector"]], textposition="top center",
+                                 textfont={"color": "#e6edf3", "size": 10},
+                                 hovertext=[hover[-1]], hoverinfo="text", showlegend=False))
+
+    fig.update_layout(
+        height=560, margin={"l": 40, "r": 20, "t": 10, "b": 40},
+        paper_bgcolor="#111826", plot_bgcolor="#111826", font={"color": "#c9d1d9"},
+        xaxis={"title": "RS-Ratio (relative strength vs Nifty 50)", "range": [lo, hi],
+               "gridcolor": "#1e293b", "zeroline": False},
+        yaxis={"title": "RS-Momentum", "range": [lo, hi], "gridcolor": "#1e293b", "zeroline": False},
+    )
+    return fig
+
+
+def _render_rrg_section(df_aug: pd.DataFrame) -> None:
+    """Relative Rotation Graph panel: controls, chart, 4-column quadrant strip."""
+    from utils.sector_rotation import compute_sector_rrg
+
+    st.markdown('<div class="sr-panel-title" style="font-size:0.9rem;margin-top:16px;">'
+                '🔄 RELATIVE ROTATION GRAPH (RRG)</div>'
+                '<div style="font-size:0.7rem;color:#8b949e;margin-bottom:6px;">'
+                'Equal-weighted sector composites vs Nifty 50, z-score normalised around 100 &mdash; a '
+                'JdK-inspired proxy built from constituent closes, not a live sectoral index feed. '
+                'Clockwise rotation: Improving &rarr; Leading &rarr; Weakening &rarr; Lagging.</div>',
+                unsafe_allow_html=True)
+
+    def _body():
+        c1, c2, c3, c4 = st.columns([1, 1.3, 1.6, 2])
+        tf_label = c1.radio("Timeframe", ["Weekly", "Daily"], horizontal=True, key="rrg_tf")
+        trail_len = c2.slider("Trail points", 3, 10, 5, key="rrg_trail")
+        quads = c3.multiselect("Quadrants", list(_RRG_QUADRANT_STYLE), default=list(_RRG_QUADRANT_STYLE),
+                               key="rrg_quads")
+        rrg_df = compute_sector_rrg(df_aug, timeframe="W" if tf_label == "Weekly" else "D", trail_len=trail_len)
+        if rrg_df.empty:
+            st.caption("RRG needs per-stock price history and the Nifty benchmark — not enough data yet "
+                       "(run a scan, or wait for history to accumulate).")
+            return
+        focus = c4.multiselect("Focus sectors (empty = all)", sorted(rrg_df["Sector"]), key="rrg_focus")
+        view = rrg_df[rrg_df["Quadrant"].isin(quads)] if quads else rrg_df.iloc[0:0]
+        if focus:
+            view = view[view["Sector"].isin(focus)]
+        if view.empty:
+            st.caption("No sectors match the selected quadrants / focus.")
+            return
+        st.plotly_chart(_build_rrg_figure(view), width="stretch", config={"displayModeBar": False})
+
+        cols = st.columns(4)
+        for col, q in zip(cols, ("Leading", "Weakening", "Lagging", "Improving")):
+            sty = _RRG_QUADRANT_STYLE[q]
+            g = view[view["Quadrant"] == q]
+            rows = "".join(
+                f'<div class="sr-flow-row"><span>{_SR_SECTOR_ICON.get(r["Sector"], "")} {r["Sector"]}'
+                + (f' <span class="sr-chip-badge" style="color:{sty["color"]};border-color:{sty["color"]}">NEW</span>'
+                   if r["PrevQuadrant"] != r["Quadrant"] else "")
+                + f'</span><span style="color:#8b949e">{r["RsRatio"]:.1f} / {r["RsMomentum"]:.1f}</span></div>'
+                for _, r in g.iterrows()
+            ) or '<div style="color:#8b949e;font-size:0.75rem;">—</div>'
+            col.markdown(f'<div class="sr-panel"><div class="sr-flow-col-title" style="color:{sty["color"]}">'
+                         f'{sty["label"]} ({len(g)})</div>{rows}</div>', unsafe_allow_html=True)
+
+    frag = getattr(st, "fragment", None)   # st.fragment: streamlit >= 1.37; plain call otherwise
+    (frag(_body) if frag else _body)()
+
+
 def _sector_rotation_analysis_section(df_aug: pd.DataFrame, sector_stats: pd.DataFrame,
                                        sector_history: pd.DataFrame, as_of, run_at: str) -> None:
     """Renders the full Sector Rotation Analysis block: summary cards,
@@ -195,14 +318,14 @@ def _sector_rotation_analysis_section(df_aug: pd.DataFrame, sector_stats: pd.Dat
                  'Identify where money is moving and which sectors offer the best opportunities</div>',
                  unsafe_allow_html=True)
 
-    # ── Executable / Actionable board (L · C · EQ) ─────────────────
-    from utils.sector_actionable import build_sector_actionable, sector_actionable_html
+    # ── Sector Rotation Command Center (replaces the 3-chip Executable /
+    #    Actionable board: same data, full per-sector stock lists + every
+    #    metric on this page rolled up — see utils/sector_rotation_tool.py) ──
+    from utils.sector_rotation_tool import render_sector_rotation_tool
     se_breadth = compute_stockedge_breadth(df_aug)
     se_momentum = compute_sector_momentum_scores(df_aug)
-    _board_html = sector_actionable_html(build_sector_actionable(
-        df_aug, rotation_metrics, se_breadth, se_momentum))
-    if _board_html:
-        st.markdown(_board_html, unsafe_allow_html=True)
+    render_sector_rotation_tool(df_aug, sector_stats, sector_history, rotation_metrics,
+                                se_breadth, se_momentum, icons=_SR_SECTOR_ICON)
 
     # ── main dashboard table + right column ────────────────────────
     col_left, col_right = st.columns([1.6, 1])
@@ -376,6 +499,9 @@ def _sector_rotation_analysis_section(df_aug: pd.DataFrame, sector_stats: pd.Dat
           </div>
         </div>
         """.strip(), unsafe_allow_html=True)
+
+    # ── Relative Rotation Graph (RRG) ─────────────────────────────
+    _render_rrg_section(df_aug)
 
     # ── StockEdge-style Breadth & Momentum Scores (real SMA20/50/100 +
     #    55-bar RS breadth, and 1M/3M/6M momentum scores) ──────────────
