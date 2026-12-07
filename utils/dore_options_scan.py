@@ -250,7 +250,7 @@ def _shortlist_score(row: dict, w: ShortlistWeights) -> float:
     names that scored well on a slower-moving equity setup.
     """
     conv = float(row.get("CV1_Conviction") or row.get("Conviction") or 0.0)
-    eq = float(row.get("CV1_EntryQuality") or row.get("EntryQuality") or 0.0)
+    eq = float(row.get("CV1_EntryQuality_Norm") or row.get("CV1_EntryQuality") or row.get("EntryQuality") or 0.0)
 
     # Today's % move — magnitude matters (up or down), not direction.
     # fresh_pct_chg: NaN/stale-bar -> None (NaN is truthy, so the old `a or b`

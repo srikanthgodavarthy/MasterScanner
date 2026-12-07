@@ -2474,6 +2474,7 @@ def score_stock(
     cv1 = None
     try:
         from utils.conviction_score_v1 import compute_conviction_v4
+        from utils.conviction_score_v1 import entry_quality_norm_scale as _eq_norm_scale
         cv1 = compute_conviction_v4(
             r, thesis_direction="BULLISH",
             smc_state=_cv4_smc_state, swing_label=_cv4_swing_label,
@@ -2483,6 +2484,9 @@ def score_stock(
             "CV1_Leadership":    cv1.leadership,
             "CV1_Conviction":    cv1.conviction,
             "CV1_EntryQuality":  cv1.entry_quality,
+            # [2026-12-07] Entry Quality on a 0-100 *achievable* scale (x100/75 while SMC is off and
+            # unrescaled). DORE blends EQ at a fixed 25% weight against a 75 bar tuned on that scale.
+            "CV1_EntryQuality_Norm": min(100, int(round(cv1.entry_quality * _eq_norm_scale(settings)))),
             "CV1_Composite":     cv1.composite,
             "CV1_SignalClass":   cv1.signal_class,
             # [2026-09-24] CV4_* aliases of the same values. The Sep-2 cutover

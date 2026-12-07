@@ -950,7 +950,12 @@ class MasterScannerSignal:
             row.get("T2") or row.get("Target") or row.get("TargetPrice") or current_price
         )
         conviction = float(row.get("CV1_Conviction") or row.get("Conviction") or 0.0)
-        entry_quality = float(row.get("CV1_EntryQuality") or row.get("EntryQuality") or 0.0)
+        # [2026-12-07] Prefer the scanner's normalised Entry Quality (0-100 achievable scale): with SMC
+        # off and no CV4 rescale raw EQ tops out at 75, which would cut DORE's 25%-weight EQ term by a
+        # quarter and drop every confidence ~5 pts under the 75 bar. Absent (old rows/snapshots) -> raw.
+        _eq_norm = row.get("CV1_EntryQuality_Norm")
+        entry_quality = float(_eq_norm if _eq_norm is not None else
+                              (row.get("CV1_EntryQuality") or row.get("EntryQuality") or 0.0))
         trend_phase = str(row.get("TrendPhase") or row.get("Lifecycle") or "").upper()
         rsi = float(row.get("_rsi") or row.get("RSI") or 0.0)
         volume = float(row.get("_vol_ratio") or row.get("Volume") or 0.0)

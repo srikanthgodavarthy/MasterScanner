@@ -1969,6 +1969,22 @@ SMC_SWEEP_BREAK_CONVICTION_PTS = 3    # of the 15 nominal Conviction SMC points
 # this constant (tests/test_cv4_breakdown_labels.py pins "Elite is reachable").
 SMC_SWEEP_BREAK_ENTRY_PTS      = 10   # Entry-Quality SMC points (nominal budget 25)
 
+# Entry Quality's achievable ceiling once SMC is removed (the non-SMC components sum to 75).
+EQ_NON_SMC_MAX = 75
+
+
+def entry_quality_norm_scale(settings: Optional[dict] = None) -> float:
+    """[2026-12-07] Factor that puts Entry Quality back on a 0-100 *achievable* scale.
+
+    With SMC off and no rescale (the live default since 2026-12-02) Entry Quality tops out at
+    EQ_NON_SMC_MAX (75), so its weight in any downstream blend is silently 25% lighter than the
+    weight on paper. Consumers that blend EQ with fixed weights/bars calibrated on a 0-100 scale
+    (DORE: confidence = ... + 25% x Entry Quality, bar 75) read EQ x this factor instead.
+    1.0 whenever the score is already normalised (rescale on) or SMC scoring is on."""
+    smc_on, rescaled = _smc_mode(settings)
+    return 1.0 if (smc_on or rescaled) else 100.0 / EQ_NON_SMC_MAX
+
+
 
 def smc_sweep_break_present(smc_state, thesis_direction: str = "BULLISH") -> bool:
     """True iff the thesis side shows a liquidity sweep AND a confirmed break.
@@ -2259,7 +2275,7 @@ def _entry_quality_v4(r: "BarResult", smc_state=None, current_price: Optional[fl
     if _smc_on:
         total = min(_others + eq_smc_entry_structure, 100)
     elif _smc_rescaled:
-        total = min(round(_others * (100 / 75)), 100)   # reweighting, NOT an ablation
+        total = min(round(_others * (100 / EQ_NON_SMC_MAX)), 100)   # reweighting, NOT an ablation
     else:
         total = _others                                  # pure ablation: total_on - eq_smc
     total = max(total, 0)
