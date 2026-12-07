@@ -197,7 +197,10 @@ def _sector_rotation_analysis_section(df_aug: pd.DataFrame, sector_stats: pd.Dat
 
     # ── Executable / Actionable board (L · C · EQ) ─────────────────
     from utils.sector_actionable import build_sector_actionable, sector_actionable_html
-    _board_html = sector_actionable_html(build_sector_actionable(df_aug))
+    se_breadth = compute_stockedge_breadth(df_aug)
+    se_momentum = compute_sector_momentum_scores(df_aug)
+    _board_html = sector_actionable_html(build_sector_actionable(
+        df_aug, rotation_metrics, se_breadth, se_momentum))
     if _board_html:
         st.markdown(_board_html, unsafe_allow_html=True)
 
@@ -376,8 +379,6 @@ def _sector_rotation_analysis_section(df_aug: pd.DataFrame, sector_stats: pd.Dat
 
     # ── StockEdge-style Breadth & Momentum Scores (real SMA20/50/100 +
     #    55-bar RS breadth, and 1M/3M/6M momentum scores) ──────────────
-    se_breadth = compute_stockedge_breadth(df_aug)
-    se_momentum = compute_sector_momentum_scores(df_aug)
     if not se_breadth.empty or not se_momentum.empty:
         st.markdown(
             '<div class="sr-panel" style="margin-top:16px;">'
