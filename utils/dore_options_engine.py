@@ -489,7 +489,7 @@ class DoreOptionsSettings:
     # sector_strength_neutral (0 at neutral, so the book's average confidence and the 75 bar keep their
     # calibration), sign-flipped for PE plans (a weak sector supports a put). Not a gate. Sectors with fewer
     # than sector_strength_min_stocks scanned names get no tilt. Indices have no sector -> never tilted.
-    enable_sector_strength:     bool  = True
+    enable_sector_strength:     bool  = False # making this as false due to higher memory consumption
     sector_strength_max_adj:    float = 5.0
     sector_strength_neutral:    float = 50.0
     sector_strength_min_stocks: int   = 3
