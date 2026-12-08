@@ -319,6 +319,11 @@ TOOL_CSS = """
 .srt-sec { display:flex; justify-content:space-between; font-size:0.74rem; padding:3px 0;
            border-bottom:1px solid #161d2c; }
 .srt-sec:last-child { border-bottom:none; }
+@media (max-width: 640px) {
+  .srt-cards { grid-template-columns:repeat(2,1fr); }
+  .srt-phases { grid-template-columns:1fr; }
+  .srt-card-num { font-size:1.2rem; }
+}
 .srt-tag { font-size:0.58rem; font-weight:700; border:1px solid; border-radius:3px; padding:0 4px; margin-left:6px; }
 </style>
 """
@@ -368,43 +373,106 @@ def phase_board_html(master: pd.DataFrame, icons: dict | None = None) -> str:
     return f'<div class="srt-phases">{blocks}</div>'
 
 
-def rotation_map_svg(master: pd.DataFrame) -> str:
-    """Quadrant scatter: x = 3M momentum score (level), y = 1M minus 3M (acceleration).
-    Dot colour = Direction; dot size = executable + actionable count."""
+def _place_labels(points: list[dict], width_px: float = 420.0, height_px: float = 440.0) -> dict:
+    """Greedy, collision-free label placement in pixel space (assumes a phone-width plot so
+    a label that fits there fits everywhere). `points`: dicts with name, px, py (0-1 plot
+    fractions), r (dot radius px), prio (higher = placed first). Returns {name: textposition}
+    for the labels that found a free slot; the rest are left to hover/tap so nothing overlaps."""
+    placed: list[tuple[float, float, float, float]] = []      # label rects
+    dots = [(p["px"] * width_px, (1 - p["py"]) * height_px, p["r"]) for p in points]
+    out: dict = {}
+
+    def hit(a, b):
+        return not (a[2] <= b[0] or b[2] <= a[0] or a[3] <= b[1] or b[3] <= a[1])
+
+    for p in sorted(points, key=lambda q: -q["prio"]):
+        x, y, r = p["px"] * width_px, (1 - p["py"]) * height_px, p["r"]
+        w, h = len(p["name"]) * 5.8 + 4, 12.0
+        cands = (("top center", (x - w / 2, y - r - 2 - h, x + w / 2, y - r - 2)),
+                 ("bottom center", (x - w / 2, y + r + 2, x + w / 2, y + r + 2 + h)),
+                 ("middle right", (x + r + 3, y - h / 2, x + r + 3 + w, y + h / 2)),
+                 ("middle left", (x - r - 3 - w, y - h / 2, x - r - 3, y + h / 2)))
+        for pos, rect in cands:
+            if rect[0] < 0 or rect[2] > width_px or rect[1] < 0 or rect[3] > height_px:
+                continue
+            if any(hit(rect, q) for q in placed):
+                continue
+            if any(hit(rect, (dx - dr, dy - dr, dx + dr, dy + dr)) for dx, dy, dr in dots):
+                continue
+            placed.append(rect)
+            out[p["name"]] = pos
+            break
+    return out
+
+
+def rotation_map_figure(master: pd.DataFrame):
+    """Responsive quadrant map. x = 3M momentum score (50 = in line with Nifty),
+    y = 1M minus 3M (accelerating when > 0). Axes auto-fit the cluster (outliers are pinned
+    to the edge as diamonds, true values in the tooltip); labels are collision-free and the
+    rest are tap/hover. Dot colour = Direction, size = executable + actionable count."""
+    import plotly.graph_objects as go
+
     if master is None or master.empty:
-        return ""
-    m = master.dropna(subset=["Mom3M", "Mom1M"])
+        return None
+    m = master.dropna(subset=["Mom3M", "Mom1M"]).copy()
     if m.empty:
-        return ""
-    W, H, PAD = 640, 400, 34
-    span_y = max(10.0, float((m["Mom1M"] - m["Mom3M"]).abs().max()) * 1.15)
-    xs = lambda v: PAD + (min(100.0, max(0.0, float(v))) / 100.0) * (W - 2 * PAD)
-    ys = lambda v: H / 2 - (max(-span_y, min(span_y, float(v))) / span_y) * (H / 2 - PAD)
-    cx, cy = xs(50), H / 2
-    parts = [f'<svg viewBox="0 0 {W} {H}" xmlns="http://www.w3.org/2000/svg" '
-             f'style="width:100%;height:auto;font-family:\'JetBrains Mono\',monospace;">',
-             f'<rect x="0" y="0" width="{W}" height="{H}" fill="#0d1421" rx="8"/>']
-    quads = ((cx, PAD / 2, W - PAD, cy, "#3fb950", "LEADING", W - PAD - 6, PAD / 2 + 14, "end"),
-             (PAD, PAD / 2, cx, cy, "#58a6ff", "IMPROVING", PAD + 6, PAD / 2 + 14, "start"),
-             (cx, cy, W - PAD, H - PAD / 2, "#d29922", "WEAKENING", W - PAD - 6, H - PAD / 2 - 6, "end"),
-             (PAD, cy, cx, H - PAD / 2, "#f85149", "LAGGING", PAD + 6, H - PAD / 2 - 6, "start"))
-    for x0, y0, x1, y1, col, lab, tx, ty, anchor in quads:
-        parts.append(f'<rect x="{x0:.0f}" y="{y0:.0f}" width="{x1 - x0:.0f}" height="{y1 - y0:.0f}" fill="{col}" opacity="0.07"/>')
-        parts.append(f'<text x="{tx:.0f}" y="{ty:.0f}" fill="{col}" font-size="10" font-weight="700" text-anchor="{anchor}">{lab}</text>')
-    parts.append(f'<line x1="{cx:.0f}" y1="{PAD / 2:.0f}" x2="{cx:.0f}" y2="{H - PAD / 2:.0f}" stroke="#2a3346"/>')
-    parts.append(f'<line x1="{PAD}" y1="{cy:.0f}" x2="{W - PAD}" y2="{cy:.0f}" stroke="#2a3346"/>')
-    parts.append(f'<text x="{W / 2:.0f}" y="{H - 4}" fill="#8b949e" font-size="9" text-anchor="middle">3M momentum score → (50 = in line with Nifty)</text>')
-    parts.append(f'<text x="10" y="{H / 2:.0f}" fill="#8b949e" font-size="9" text-anchor="middle" '
-                 f'transform="rotate(-90 10 {H / 2:.0f})">1M − 3M (accelerating ↑)</text>')
-    for i, (_, r) in enumerate(m.iterrows()):
-        x, y = xs(r["Mom3M"]), ys(r["Mom1M"] - r["Mom3M"])
-        rad = 4 + min(10, int(r["Executable"]) + int(r["Actionable"])) * 0.6
-        col = _DIR_COLOR.get(r["Direction"], "#8b949e")
-        dy = -8 - rad if i % 2 == 0 else rad + 11          # alternate label above/below to limit overlap
-        parts.append(f'<circle cx="{x:.1f}" cy="{y:.1f}" r="{rad:.1f}" fill="{col}" fill-opacity="0.75" stroke="{col}"/>')
-        parts.append(f'<text x="{x:.1f}" y="{y + dy:.1f}" fill="#e6edf3" font-size="9" text-anchor="middle">{html.escape(str(r["Sector"]))}</text>')
-    parts.append("</svg>")
-    return "".join(parts)
+        return None
+    m["_x"] = m["Mom3M"].astype(float)
+    m["_y"] = (m["Mom1M"] - m["Mom3M"]).astype(float)
+
+    xl, xh = float(m["_x"].quantile(0.05)), float(m["_x"].quantile(0.95))
+    pad = max(5.0, (xh - xl) * 0.2)
+    x_lo, x_hi = max(0.0, min(xl, 50.0) - pad), min(100.0, max(xh, 50.0) + pad)
+    y_half = max(5.0, float(max(abs(m["_y"].quantile(0.05)), abs(m["_y"].quantile(0.95)))) * 1.25)
+
+    m["_cx"] = m["_x"].clip(x_lo, x_hi)
+    m["_cy"] = m["_y"].clip(-y_half, y_half)
+    m["_off"] = (m["_cx"] != m["_x"]) | (m["_cy"] != m["_y"])
+    m["_n"] = m["Executable"].fillna(0).astype(int) + m["Actionable"].fillna(0).astype(int)
+    m["_r"] = 5 + m["_n"].clip(upper=10) * 0.7
+
+    pts = [{"name": str(r["Sector"]), "px": (r["_cx"] - x_lo) / (x_hi - x_lo),
+            "py": (r["_cy"] + y_half) / (2 * y_half), "r": r["_r"],
+            "prio": r["_n"] * 100 + abs(r["_cx"] - 50) + abs(r["_cy"])} for _, r in m.iterrows()]
+    pos = _place_labels(pts)
+
+    fig = go.Figure()
+    for x0, x1, y0, y1, col, lab, ax, ay in (
+            (50, x_hi, 0, y_half, "#3fb950", "LEADING", "right", "top"),
+            (x_lo, 50, 0, y_half, "#58a6ff", "IMPROVING", "left", "top"),
+            (50, x_hi, -y_half, 0, "#d29922", "WEAKENING", "right", "bottom"),
+            (x_lo, 50, -y_half, 0, "#f85149", "LAGGING", "left", "bottom")):
+        fig.add_shape(type="rect", x0=x0, x1=x1, y0=y0, y1=y1, fillcolor=col, opacity=0.07,
+                      line={"width": 0}, layer="below")
+        fig.add_annotation(x=x1 if ax == "right" else x0, y=y1 if ay == "top" else y0, text=f"<b>{lab}</b>",
+                           showarrow=False, xanchor=ax, yanchor=ay, xshift=-4 if ax == "right" else 4,
+                           yshift=-3 if ay == "top" else 3, font={"color": col, "size": 10})
+    fig.add_hline(y=0, line={"color": "#3a4660", "dash": "dash", "width": 1})
+    fig.add_vline(x=50, line={"color": "#3a4660", "dash": "dash", "width": 1})
+
+    hover = [
+        f"<b>{r['Sector']}</b><br>{r['Phase']} · {r['Direction'] or '—'} · {r['Action'] or '—'}"
+        f"<br>3M {r['_x']:.0f} · 1M {r['Mom1M']:.0f} · accel {r['_y']:+.0f}"
+        f"<br>{int(r['Executable'])} executable · {int(r['Actionable'])} actionable"
+        + ("<br><i>(off-scale, pinned to edge)</i>" if r["_off"] else "")
+        for _, r in m.iterrows()]
+    fig.add_trace(go.Scatter(
+        x=m["_cx"], y=m["_cy"], mode="markers+text", hovertext=hover, hoverinfo="text",
+        text=[pos.get(str(sct), "") and str(sct) for sct in m["Sector"]],
+        textposition=[pos.get(str(sct), "top center") for sct in m["Sector"]],
+        textfont={"color": "#e6edf3", "size": 10},
+        marker={"size": (m["_r"] * 2).tolist(), "symbol": ["diamond" if o else "circle" for o in m["_off"]],
+                "color": [_DIR_COLOR.get(d, "#8b949e") for d in m["Direction"]], "opacity": 0.85,
+                "line": {"color": "#0a0e1a", "width": 1}}))
+    fig.update_layout(
+        height=440, margin={"l": 44, "r": 10, "t": 8, "b": 44}, showlegend=False,
+        paper_bgcolor="#111826", plot_bgcolor="#111826", font={"color": "#c9d1d9"},
+        dragmode=False, hoverlabel={"bgcolor": "#0d1421", "font": {"size": 11}},
+        xaxis={"title": {"text": "3M momentum score (50 = in line with Nifty)", "font": {"size": 10}},
+               "range": [x_lo, x_hi], "gridcolor": "#1e293b", "zeroline": False, "fixedrange": True},
+        yaxis={"title": {"text": "1M − 3M (accelerating ↑)", "font": {"size": 10}},
+               "range": [-y_half, y_half], "gridcolor": "#1e293b", "zeroline": False, "fixedrange": True})
+    return fig
 
 
 # ── streamlit renderer (streamlit imported lazily so the module is test-importable) ──
@@ -433,19 +501,17 @@ def render_sector_rotation_tool(df: pd.DataFrame, sector_stats: pd.DataFrame, hi
                 'stocks to trade inside it.</div>', unsafe_allow_html=True)
     st.markdown(kpi_cards_html(kpis), unsafe_allow_html=True)
 
-    c1, c2 = st.columns([1.15, 1])
-    with c1:
-        svg = rotation_map_svg(master) or (
-            '<div style="color:#8b949e;font-size:0.75rem;">Needs RS1m/RS3m from a completed scan.</div>')
-        st.markdown('<div class="sr-panel"><div class="sr-panel-title">ROTATION MAP</div>'
-                    + svg +
-                    '<div style="font-size:0.63rem;color:#8b949e;margin-top:6px;">Dot colour = Direction '
-                    '(green in · amber stable · red out); dot size = executable + actionable stocks.</div></div>',
-                    unsafe_allow_html=True)
-    with c2:
-        st.markdown('<div class="sr-panel"><div class="sr-panel-title">SECTORS BY PHASE '
-                    '<span style="color:#8b949e;font-weight:400;">(score · executable/actionable)</span></div>'
-                    f'{phase_board_html(master, icons)}</div>', unsafe_allow_html=True)
+    st.markdown('<div class="sr-panel-title">ROTATION MAP '
+                '<span style="color:#8b949e;font-weight:400;">— tap a dot for details · green in, amber stable, '
+                'red out · bigger dot = more executable/actionable stocks</span></div>', unsafe_allow_html=True)
+    fig = rotation_map_figure(master)
+    if fig is not None:
+        st.plotly_chart(fig, width="stretch", config={"displayModeBar": False, "scrollZoom": False})
+    else:
+        st.caption("Rotation map needs RS1m/RS3m from a completed scan.")
+    st.markdown('<div class="sr-panel"><div class="sr-panel-title">SECTORS BY PHASE '
+                '<span style="color:#8b949e;font-weight:400;">(strength · executable/actionable)</span></div>'
+                f'{phase_board_html(master, icons)}</div>', unsafe_allow_html=True)
 
     st.markdown('<div class="sr-panel-title" style="margin-top:16px;">MASTER SECTOR TABLE '
                 '<span style="color:#8b949e;font-weight:400;">— every metric on this page, one row per sector '
