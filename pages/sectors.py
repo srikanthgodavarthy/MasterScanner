@@ -32,6 +32,7 @@ import streamlit as st
 
 from utils.time_utils import now_ist as _now_ist, today_ist, IST as _IST
 from utils.sector_map import build_sector_stats
+from utils.sector_colors import sector_color, with_alpha, darken
 from utils.pct_change import freshen_scan_df as _freshen_scan_df
 
 logger = logging.getLogger(__name__)
@@ -141,7 +142,9 @@ def _build_rrg_figure(rrg_df: pd.DataFrame, selected_sectors: list[str] | None =
         trail = r["Trail"]
         xs = [p["rs_ratio"] for p in trail]
         ys = [p["rs_momentum"] for p in trail]
-        color = _RRG_QUADRANT_STYLE.get(r["Quadrant"], {"color": "#8b949e"})["color"]
+        qcolor = _RRG_QUADRANT_STYLE.get(r["Quadrant"], {"color": "#8b949e"})["color"]
+        color = sector_color(r["Sector"])                # [2026-12-08] one colour per sector, not per quadrant
+        trail_line, trail_dot, arrow_col = with_alpha(color, 0.38), with_alpha(color, 0.55), darken(color, 0.40)
         hover = [
             f"<b>{r['Sector']}</b><br>{r['PrevQuadrant']} → {r['Quadrant']}<br>"
             f"RS-Ratio: {p['rs_ratio']:.2f}<br>RS-Momentum: {p['rs_momentum']:.2f}<br>"
@@ -149,15 +152,15 @@ def _build_rrg_figure(rrg_df: pd.DataFrame, selected_sectors: list[str] | None =
             for p in trail
         ]
         fig.add_trace(go.Scatter(x=xs, y=ys, mode="lines+markers", name=r["Sector"], legendgroup=r["Sector"],
-                                 line={"color": color, "width": 1.5}, marker={"size": 5, "color": color},
-                                 opacity=0.7, text=hover, hoverinfo="text", showlegend=False))
+                                 line={"color": trail_line, "width": 1.2}, marker={"size": 4, "color": trail_dot},
+                                 text=hover, hoverinfo="text", showlegend=False))
         if len(trail) >= 2:   # arrowhead on the final segment, pointing along its direction
             fig.add_trace(go.Scatter(x=xs[-2:], y=ys[-2:], mode="markers", legendgroup=r["Sector"],
-                                     marker={"symbol": "arrow", "size": [0, 13], "color": color,
+                                     marker={"symbol": "arrow", "size": [0, 14], "color": arrow_col,
                                              "angleref": "previous"},
                                      hoverinfo="skip", showlegend=False))
         fig.add_trace(go.Scatter(x=[xs[-1]], y=[ys[-1]], mode="markers+text", legendgroup=r["Sector"],
-                                 marker={"size": 9, "color": color, "line": {"color": "#0a0e1a", "width": 1}},
+                                 marker={"size": 10, "color": color, "line": {"color": qcolor, "width": 2}},
                                  text=[r["Sector"]], textposition="top center",
                                  textfont={"color": "#e6edf3", "size": 10},
                                  hovertext=[hover[-1]], hoverinfo="text", showlegend=False))
@@ -213,7 +216,9 @@ def _render_rrg_section(df_aug: pd.DataFrame, default_rrg: pd.DataFrame | None =
             sty = _RRG_QUADRANT_STYLE[q]
             g = view[view["Quadrant"] == q]
             rows = "".join(
-                f'<div class="sr-flow-row"><span>{_SR_SECTOR_ICON.get(r["Sector"], "")} {r["Sector"]}'
+                f'<div class="sr-flow-row"><span><span style="display:inline-block;width:9px;height:9px;border-radius:50%;'
+                f'background:{sector_color(r["Sector"])};margin-right:6px;"></span>'
+                f'{_SR_SECTOR_ICON.get(r["Sector"], "")} {r["Sector"]}'
                 + (f' <span class="sr-chip-badge" style="color:{sty["color"]};border-color:{sty["color"]}">NEW</span>'
                    if r["PrevQuadrant"] != r["Quadrant"] else "")
                 + f'</span><span style="color:#8b949e">{r["RsRatio"]:.1f} / {r["RsMomentum"]:.1f}</span></div>'
