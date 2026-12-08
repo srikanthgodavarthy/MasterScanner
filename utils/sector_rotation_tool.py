@@ -46,24 +46,16 @@ _DEAD_PLAN_STATES = ("T1_HIT", "CLOSED", "EXPIRED")
 
 _TIER_ORDER = {"Elite": 0, "Execute": 1, "Actionable": 2}
 _ALIGN_ORDER = {"Tailwind": 0, "Neutral": 1, "Headwind": 2}
-_PHASE_ORDER = ("Leading", "Improving", "Weakening", "Lagging")
-_PHASE_STYLE = {          # colour, one-line meaning
-    "Leading":   ("#3fb950", "Strong & accelerating"),
-    "Improving": ("#58a6ff", "Weak but accelerating"),
-    "Weakening": ("#d29922", "Strong but fading"),
-    "Lagging":   ("#f85149", "Weak & fading"),
-    "n/a":       ("#8b949e", "No momentum data"),
-}
-_DIR_COLOR = {"Rotating In": "#3fb950", "Stable": "#d29922", "Rotating Out": "#f85149"}
 
 MASTER_COLUMNS = [
-    "Sector", "Stocks", "Phase", "Signal", "Direction", "Action", "Strength",
-    "Breadth", "Rs55", "Rsi50", "Sma20", "Sma50", "Sma100",
-    "Mom1M", "Mom3M", "Mom6M", "Mom5D", "Mom20D",
-    "AvgChg", "AdvancingPct", "FlowToday", "Flow5D",
-    "RankToday", "RankPrev", "RankChg", "AvgLeadership", "OppScore",
-    "Executable", "Actionable",
+    "Sector", "Phase", "Signal", "Direction", "Action", "Strength", "Executable", "Actionable",
+    "Breadth", "Mom1M", "Mom3M", "Mom6M", "Mom5D", "Mom20D", "RankToday", "RankChg",
+    "FlowToday", "Flow5D", "AvgChg", "AdvancingPct", "Rs55", "Rsi50", "Sma20", "Sma50", "Sma100",
+    "AvgLeadership", "OppScore", "RankPrev", "Stocks",
 ]
+# default view of the master table; the checkbox reveals the rest
+COMPACT_COLUMNS = ["Sector", "Phase", "Signal", "Direction", "Action", "Strength", "Executable", "Actionable",
+                   "Breadth", "Mom1M", "Mom3M", "Mom6M", "RankChg", "FlowToday"]
 
 
 # ── small helpers ───────────────────────────────────────────────────
@@ -154,9 +146,12 @@ def _rank_maps(history: pd.DataFrame, sector_stats: pd.DataFrame) -> tuple[dict,
 # ── master sector table ─────────────────────────────────────────────
 def build_sector_master(df: pd.DataFrame, sector_stats: pd.DataFrame = None,
                         history: pd.DataFrame = None, rotation_metrics: pd.DataFrame = None,
-                        se_breadth: pd.DataFrame = None, se_momentum: pd.DataFrame = None) -> pd.DataFrame:
+                        se_breadth: pd.DataFrame = None, se_momentum: pd.DataFrame = None,
+                        rrg: pd.DataFrame = None) -> pd.DataFrame:
     """One row per sector carrying every metric on the Sectors page (see MASTER_COLUMNS),
-    ordered strongest first (Rotation Strength, then executable count)."""
+    ordered strongest first (Rotation Strength, then executable count). Phase is the sector's
+    RRG quadrant when `rrg` (compute_sector_rrg output) has it, so the page has ONE definition
+    of Leading/Improving/Weakening/Lagging; otherwise the 3M/1M score proxy (_phase)."""
     if df is None or df.empty or "Stock" not in df.columns:
         return pd.DataFrame(columns=MASTER_COLUMNS)
 
@@ -176,13 +171,15 @@ def build_sector_master(df: pd.DataFrame, sector_stats: pd.DataFrame = None,
     avg_lead, opp = _lookup(st_, "AvgLeadership"), _lookup(st_, "OppScore")
     adv, n_stk = _lookup(st_, "Advancing"), _lookup(st_, "StockCount")
     rank_today, rank_prev = _rank_maps(history, st_)
+    rrg_quad = ({str(a): str(b) for a, b in zip(rrg["Sector"], rrg["Quadrant"])}
+                if rrg is not None and not rrg.empty else {})
 
     rows = []
     for sector, g in w.groupby("_sector"):
         s = str(sector)
         r = rec.loc[g.index]
         n = len(g)
-        phase = _phase(_nz(m3.get(s)), _nz(m1.get(s)))
+        phase = rrg_quad.get(s) or _phase(_nz(m3.get(s)), _nz(m1.get(s)))
         d = direction.get(s)
         rt, rp = rank_today.get(s), rank_prev.get(s)
         rows.append({
@@ -312,19 +309,10 @@ TOOL_CSS = """
 .srt-card-label { font-size:0.64rem; letter-spacing:0.06em; color:#8b949e; }
 .srt-card-num { font-size:1.5rem; font-weight:800; margin-top:4px; }
 .srt-card-sub { font-size:0.64rem; color:#8b949e; margin-top:2px; }
-.srt-phases { display:grid; grid-template-columns:repeat(2,1fr); gap:10px; }
-.srt-phase { border:1px solid #1e293b; border-radius:8px; padding:10px 12px; background:#0d1421; }
-.srt-phase-title { font-size:0.72rem; font-weight:700; letter-spacing:0.04em; }
-.srt-phase-sub { font-size:0.6rem; color:#8b949e; margin-bottom:6px; }
-.srt-sec { display:flex; justify-content:space-between; font-size:0.74rem; padding:3px 0;
-           border-bottom:1px solid #161d2c; }
-.srt-sec:last-child { border-bottom:none; }
 @media (max-width: 640px) {
   .srt-cards { grid-template-columns:repeat(2,1fr); }
-  .srt-phases { grid-template-columns:1fr; }
   .srt-card-num { font-size:1.2rem; }
 }
-.srt-tag { font-size:0.58rem; font-weight:700; border:1px solid; border-radius:3px; padding:0 4px; margin-left:6px; }
 </style>
 """
 
@@ -351,128 +339,19 @@ def kpi_cards_html(k: dict) -> str:
             + "</div>")
 
 
-def phase_board_html(master: pd.DataFrame, icons: dict | None = None) -> str:
-    if master is None or master.empty:
-        return ""
-    icons = icons or {}
-    blocks = ""
-    for ph in _PHASE_ORDER:
-        color, meaning = _PHASE_STYLE[ph]
-        g = master[master["Phase"] == ph].sort_values("Strength", ascending=False, na_position="last")
-        rows = ""
-        for _, r in g.iterrows():
-            dcol = _DIR_COLOR.get(r["Direction"], "#8b949e")
-            st_txt = "—" if pd.isna(r["Strength"]) else f'{r["Strength"]:.0f}'
-            rows += (f'<div class="srt-sec"><span>{icons.get(r["Sector"], "")} {html.escape(r["Sector"])}'
-                     f'<span class="srt-tag" style="color:{dcol};border-color:{dcol}">{html.escape(str(r["Action"] or "—"))}</span></span>'
-                     f'<span style="color:#8b949e">{st_txt} · {int(r["Executable"])}E/{int(r["Actionable"])}A</span></div>')
-        rows = rows or '<div class="srt-sec" style="color:#8b949e">none</div>'
-        blocks += (f'<div class="srt-phase" style="border-top:2px solid {color}">'
-                   f'<div class="srt-phase-title" style="color:{color}">{ph.upper()} ({len(g)})</div>'
-                   f'<div class="srt-phase-sub">{meaning}</div>{rows}</div>')
-    return f'<div class="srt-phases">{blocks}</div>'
-
-
-def _place_labels(points: list[dict], width_px: float = 420.0, height_px: float = 440.0) -> dict:
-    """Greedy, collision-free label placement in pixel space (assumes a phone-width plot so
-    a label that fits there fits everywhere). `points`: dicts with name, px, py (0-1 plot
-    fractions), r (dot radius px), prio (higher = placed first). Returns {name: textposition}
-    for the labels that found a free slot; the rest are left to hover/tap so nothing overlaps."""
-    placed: list[tuple[float, float, float, float]] = []      # label rects
-    dots = [(p["px"] * width_px, (1 - p["py"]) * height_px, p["r"]) for p in points]
-    out: dict = {}
-
-    def hit(a, b):
-        return not (a[2] <= b[0] or b[2] <= a[0] or a[3] <= b[1] or b[3] <= a[1])
-
-    for p in sorted(points, key=lambda q: -q["prio"]):
-        x, y, r = p["px"] * width_px, (1 - p["py"]) * height_px, p["r"]
-        w, h = len(p["name"]) * 5.8 + 4, 12.0
-        cands = (("top center", (x - w / 2, y - r - 2 - h, x + w / 2, y - r - 2)),
-                 ("bottom center", (x - w / 2, y + r + 2, x + w / 2, y + r + 2 + h)),
-                 ("middle right", (x + r + 3, y - h / 2, x + r + 3 + w, y + h / 2)),
-                 ("middle left", (x - r - 3 - w, y - h / 2, x - r - 3, y + h / 2)))
-        for pos, rect in cands:
-            if rect[0] < 0 or rect[2] > width_px or rect[1] < 0 or rect[3] > height_px:
-                continue
-            if any(hit(rect, q) for q in placed):
-                continue
-            if any(hit(rect, (dx - dr, dy - dr, dx + dr, dy + dr)) for dx, dy, dr in dots):
-                continue
-            placed.append(rect)
-            out[p["name"]] = pos
-            break
-    return out
-
-
-def rotation_map_figure(master: pd.DataFrame):
-    """Responsive quadrant map. x = 3M momentum score (50 = in line with Nifty),
-    y = 1M minus 3M (accelerating when > 0). Axes auto-fit the cluster (outliers are pinned
-    to the edge as diamonds, true values in the tooltip); labels are collision-free and the
-    rest are tap/hover. Dot colour = Direction, size = executable + actionable count."""
-    import plotly.graph_objects as go
-
-    if master is None or master.empty:
-        return None
-    m = master.dropna(subset=["Mom3M", "Mom1M"]).copy()
-    if m.empty:
-        return None
-    m["_x"] = m["Mom3M"].astype(float)
-    m["_y"] = (m["Mom1M"] - m["Mom3M"]).astype(float)
-
-    xl, xh = float(m["_x"].quantile(0.05)), float(m["_x"].quantile(0.95))
-    pad = max(5.0, (xh - xl) * 0.2)
-    x_lo, x_hi = max(0.0, min(xl, 50.0) - pad), min(100.0, max(xh, 50.0) + pad)
-    y_half = max(5.0, float(max(abs(m["_y"].quantile(0.05)), abs(m["_y"].quantile(0.95)))) * 1.25)
-
-    m["_cx"] = m["_x"].clip(x_lo, x_hi)
-    m["_cy"] = m["_y"].clip(-y_half, y_half)
-    m["_off"] = (m["_cx"] != m["_x"]) | (m["_cy"] != m["_y"])
-    m["_n"] = m["Executable"].fillna(0).astype(int) + m["Actionable"].fillna(0).astype(int)
-    m["_r"] = 5 + m["_n"].clip(upper=10) * 0.7
-
-    pts = [{"name": str(r["Sector"]), "px": (r["_cx"] - x_lo) / (x_hi - x_lo),
-            "py": (r["_cy"] + y_half) / (2 * y_half), "r": r["_r"],
-            "prio": r["_n"] * 100 + abs(r["_cx"] - 50) + abs(r["_cy"])} for _, r in m.iterrows()]
-    pos = _place_labels(pts)
-
-    fig = go.Figure()
-    for x0, x1, y0, y1, col, lab, ax, ay in (
-            (50, x_hi, 0, y_half, "#3fb950", "LEADING", "right", "top"),
-            (x_lo, 50, 0, y_half, "#58a6ff", "IMPROVING", "left", "top"),
-            (50, x_hi, -y_half, 0, "#d29922", "WEAKENING", "right", "bottom"),
-            (x_lo, 50, -y_half, 0, "#f85149", "LAGGING", "left", "bottom")):
-        fig.add_shape(type="rect", x0=x0, x1=x1, y0=y0, y1=y1, fillcolor=col, opacity=0.07,
-                      line={"width": 0}, layer="below")
-        fig.add_annotation(x=x1 if ax == "right" else x0, y=y1 if ay == "top" else y0, text=f"<b>{lab}</b>",
-                           showarrow=False, xanchor=ax, yanchor=ay, xshift=-4 if ax == "right" else 4,
-                           yshift=-3 if ay == "top" else 3, font={"color": col, "size": 10})
-    fig.add_hline(y=0, line={"color": "#3a4660", "dash": "dash", "width": 1})
-    fig.add_vline(x=50, line={"color": "#3a4660", "dash": "dash", "width": 1})
-
-    hover = [
-        f"<b>{r['Sector']}</b><br>{r['Phase']} · {r['Direction'] or '—'} · {r['Action'] or '—'}"
-        f"<br>3M {r['_x']:.0f} · 1M {r['Mom1M']:.0f} · accel {r['_y']:+.0f}"
-        f"<br>{int(r['Executable'])} executable · {int(r['Actionable'])} actionable"
-        + ("<br><i>(off-scale, pinned to edge)</i>" if r["_off"] else "")
-        for _, r in m.iterrows()]
-    fig.add_trace(go.Scatter(
-        x=m["_cx"], y=m["_cy"], mode="markers+text", hovertext=hover, hoverinfo="text",
-        text=[pos.get(str(sct), "") and str(sct) for sct in m["Sector"]],
-        textposition=[pos.get(str(sct), "top center") for sct in m["Sector"]],
-        textfont={"color": "#e6edf3", "size": 10},
-        marker={"size": (m["_r"] * 2).tolist(), "symbol": ["diamond" if o else "circle" for o in m["_off"]],
-                "color": [_DIR_COLOR.get(d, "#8b949e") for d in m["Direction"]], "opacity": 0.85,
-                "line": {"color": "#0a0e1a", "width": 1}}))
-    fig.update_layout(
-        height=440, margin={"l": 44, "r": 10, "t": 8, "b": 44}, showlegend=False,
-        paper_bgcolor="#111826", plot_bgcolor="#111826", font={"color": "#c9d1d9"},
-        dragmode=False, hoverlabel={"bgcolor": "#0d1421", "font": {"size": 11}},
-        xaxis={"title": {"text": "3M momentum score (50 = in line with Nifty)", "font": {"size": 10}},
-               "range": [x_lo, x_hi], "gridcolor": "#1e293b", "zeroline": False, "fixedrange": True},
-        yaxis={"title": {"text": "1M − 3M (accelerating ↑)", "font": {"size": 10}},
-               "range": [-y_half, y_half], "gridcolor": "#1e293b", "zeroline": False, "fixedrange": True})
-    return fig
+GLOSSARY_HTML = (
+    '<div style="font-size:0.75rem;color:#c9d1d9;line-height:1.6;">'
+    '<b>Phase</b> — the sector&#39;s RRG quadrant (equal-weighted sector composite vs Nifty 50, JdK-inspired proxy): '
+    'Leading = strong &amp; improving, Weakening = strong but fading, Lagging = weak &amp; fading, '
+    'Improving = weak but improving. Falls back to the 3M/1M momentum scores if price history is missing.<br>'
+    '<b>Signal</b> — Confirmed when Phase and Direction (breadth/price) agree, Mixed when they disagree.<br>'
+    '<b>Alignment</b> (per stock) — Tailwind: sector Rotating In and/or Leading; Headwind: Rotating Out and/or Lagging.<br>'
+    '<b>Strength / Breadth / Direction / Action</b> — Rotation Strength composite, % of stocks clearing '
+    'RS55/RSI/SMA20/50/100, and the resulting call (unchanged scanner logic). 1M/3M/6M are 0-100 '
+    'excess-return-vs-Nifty proxies, not a published index.<br>'
+    '<b>Trade levels</b> — frozen setup-plan levels when a plan exists, else live scan levels; R:R is to T1.'
+    '</div>'
+)
 
 
 # ── streamlit renderer (streamlit imported lazily so the module is test-importable) ──
@@ -484,66 +363,62 @@ def _master_display(master: pd.DataFrame) -> pd.DataFrame:
 
 def render_sector_rotation_tool(df: pd.DataFrame, sector_stats: pd.DataFrame, history: pd.DataFrame,
                                 rotation_metrics: pd.DataFrame, se_breadth: pd.DataFrame,
-                                se_momentum: pd.DataFrame, icons: dict | None = None) -> None:
+                                se_momentum: pd.DataFrame, icons: dict | None = None,
+                                rrg: pd.DataFrame | None = None, rrg_slot=None) -> None:
+    """Page body: KPI cards -> [rrg_slot(): the RRG panel, supplied by the page] -> master sector
+    table -> executable/actionable stocks by sector. Titles and the glossary live on the page."""
     import streamlit as st
 
     icons = icons or {}
-    master = build_sector_master(df, sector_stats, history, rotation_metrics, se_breadth, se_momentum)
+    master = build_sector_master(df, sector_stats, history, rotation_metrics, se_breadth, se_momentum, rrg=rrg)
     if master.empty:
         return
     picks_all = build_sector_picks(df, master, hide_dead_plans=False)
     kpis = build_kpis(master, build_sector_picks(df, master, hide_dead_plans=True))
 
     st.markdown(TOOL_CSS, unsafe_allow_html=True)
-    st.markdown('<div class="sr-panel-title" style="font-size:1rem;">🧭 SECTOR ROTATION COMMAND CENTER</div>'
-                '<div style="font-size:0.78rem;color:#8b949e;margin-bottom:2px;">'
-                'Where money is rotating, how strong each sector really is, and the executable / actionable '
-                'stocks to trade inside it.</div>', unsafe_allow_html=True)
     st.markdown(kpi_cards_html(kpis), unsafe_allow_html=True)
+    if rrg_slot is not None:
+        rrg_slot()
 
-    st.markdown('<div class="sr-panel-title">ROTATION MAP '
-                '<span style="color:#8b949e;font-weight:400;">— tap a dot for details · green in, amber stable, '
-                'red out · bigger dot = more executable/actionable stocks</span></div>', unsafe_allow_html=True)
-    fig = rotation_map_figure(master)
-    if fig is not None:
-        st.plotly_chart(fig, width="stretch", config={"displayModeBar": False, "scrollZoom": False})
-    else:
-        st.caption("Rotation map needs RS1m/RS3m from a completed scan.")
-    st.markdown('<div class="sr-panel"><div class="sr-panel-title">SECTORS BY PHASE '
-                '<span style="color:#8b949e;font-weight:400;">(strength · executable/actionable)</span></div>'
-                f'{phase_board_html(master, icons)}</div>', unsafe_allow_html=True)
+    def _table_ui():
+        st.markdown('<div class="sr-panel-title" style="margin-top:16px;">SECTOR TABLE '
+                    '<span style="color:#8b949e;font-weight:400;">— tap a header to sort</span></div>',
+                    unsafe_allow_html=True)
+        show_all = st.checkbox("Show all metrics (breadth, 5D/20D momentum, flow 5D, leadership …)", value=False,
+                               key="srt_all_cols")
+        cc = st.column_config
+        score = lambda label, help_=None: cc.ProgressColumn(label, min_value=0, max_value=100, format="%.0f", help=help_)
+        st.dataframe(
+            _master_display(master), hide_index=True, width="stretch", key="srt_master",
+            column_order=None if show_all else COMPACT_COLUMNS,
+            column_config={
+                "Sector": cc.TextColumn("Sector", pinned=True), "Stocks": cc.NumberColumn("Stocks", format="%d"),
+                "Phase": cc.TextColumn("Phase", help="RRG quadrant (relative strength vs Nifty); score-based proxy if price history is unavailable"),
+                "Signal": cc.TextColumn("Signal", help="Confirmed = Phase and Direction agree; Mixed = they disagree"),
+                "Direction": cc.TextColumn("Direction"), "Action": cc.TextColumn("Action"),
+                "Strength": score("Strength", "Rotation Strength composite (0-100)"),
+                "Breadth": score("Breadth", "Mean % of stocks clearing RS55/RSI/SMA20/50/100"),
+                "Rs55": cc.NumberColumn("RS55>0 %", format="%.0f"), "Rsi50": cc.NumberColumn("RSI>50 %", format="%.0f"),
+                "Sma20": cc.NumberColumn("SMA20 %", format="%.0f"), "Sma50": cc.NumberColumn("SMA50 %", format="%.0f"),
+                "Sma100": cc.NumberColumn("SMA100 %", format="%.0f"),
+                "Mom1M": score("1M"), "Mom3M": score("3M"), "Mom6M": score("6M"),
+                "Mom5D": cc.NumberColumn("5D Mom %", format="%+.1f"), "Mom20D": cc.NumberColumn("20D Mom %", format="%+.1f"),
+                "AvgChg": cc.NumberColumn("Avg %Chg", format="%+.2f"),
+                "AdvancingPct": cc.NumberColumn("Advancing %", format="%.0f"),
+                "FlowToday": cc.NumberColumn("Flow today (Cr)", format="%+.0f", help="Volume-weighted proxy, not traded value"),
+                "Flow5D": cc.NumberColumn("Flow 5D (Cr)", format="%+.0f"),
+                "RankToday": cc.NumberColumn("Rank", format="%d"), "RankPrev": cc.NumberColumn("Prev rank", format="%d"),
+                "RankChg": cc.NumberColumn("Rank Δ", format="%+d", help="Places gained vs previous persisted scan date"),
+                "AvgLeadership": cc.NumberColumn("Avg Leadership", format="%.0f"),
+                "OppScore": cc.NumberColumn("Opp score", format="%.0f"),
+                "Executable": cc.NumberColumn("Exec", format="%d"), "Actionable": cc.NumberColumn("Act", format="%d"),
+            })
 
-    st.markdown('<div class="sr-panel-title" style="margin-top:16px;">MASTER SECTOR TABLE '
-                '<span style="color:#8b949e;font-weight:400;">— every metric on this page, one row per sector '
-                '(click a header to sort)</span></div>', unsafe_allow_html=True)
-    cc = st.column_config
-    score = lambda label, help_=None: cc.ProgressColumn(label, min_value=0, max_value=100, format="%.0f", help=help_)
-    st.dataframe(
-        _master_display(master), hide_index=True, width="stretch", key="srt_master",
-        column_config={
-            "Sector": cc.TextColumn("Sector"), "Stocks": cc.NumberColumn("Stocks", format="%d"),
-            "Phase": cc.TextColumn("Phase", help="RRG-style: 3M score vs 50 (level) × 1M−3M (accelerating?)"),
-            "Signal": cc.TextColumn("Signal", help="Confirmed = Phase and Direction agree; Mixed = they disagree"),
-            "Direction": cc.TextColumn("Direction"), "Action": cc.TextColumn("Action"),
-            "Strength": score("Strength", "Rotation Strength composite (0-100)"),
-            "Breadth": score("Breadth", "Mean % of stocks clearing RS55/RSI/SMA20/50/100"),
-            "Rs55": cc.NumberColumn("RS55>0 %", format="%.0f"), "Rsi50": cc.NumberColumn("RSI>50 %", format="%.0f"),
-            "Sma20": cc.NumberColumn("SMA20 %", format="%.0f"), "Sma50": cc.NumberColumn("SMA50 %", format="%.0f"),
-            "Sma100": cc.NumberColumn("SMA100 %", format="%.0f"),
-            "Mom1M": score("1M"), "Mom3M": score("3M"), "Mom6M": score("6M"),
-            "Mom5D": cc.NumberColumn("5D Mom %", format="%+.1f"), "Mom20D": cc.NumberColumn("20D Mom %", format="%+.1f"),
-            "AvgChg": cc.NumberColumn("Avg %Chg", format="%+.2f"),
-            "AdvancingPct": cc.NumberColumn("Advancing %", format="%.0f"),
-            "FlowToday": cc.NumberColumn("Flow today (Cr)", format="%+.0f", help="Volume-weighted proxy, not traded value"),
-            "Flow5D": cc.NumberColumn("Flow 5D (Cr)", format="%+.0f"),
-            "RankToday": cc.NumberColumn("Rank", format="%d"), "RankPrev": cc.NumberColumn("Prev rank", format="%d"),
-            "RankChg": cc.NumberColumn("Rank Δ", format="%+d", help="Places gained vs previous persisted scan date"),
-            "AvgLeadership": cc.NumberColumn("Avg Leadership", format="%.0f"),
-            "OppScore": cc.NumberColumn("Opp score", format="%.0f"),
-            "Executable": cc.NumberColumn("Exec", format="%d"), "Actionable": cc.NumberColumn("Act", format="%d"),
-        })
+    frag = getattr(st, "fragment", None)
+    (frag(_table_ui) if frag else _table_ui)()
 
-    st.markdown('<div class="sr-panel-title" style="margin-top:16px;">EXECUTABLE &amp; ACTIONABLE STOCKS BY SECTOR</div>',
+    st.markdown('<div class="sr-panel-title" style="margin-top:16px;">STOCKS TO TRADE, BY SECTOR</div>',
                 unsafe_allow_html=True)
 
     def _picks_ui():
@@ -602,14 +477,4 @@ def render_sector_rotation_tool(df: pd.DataFrame, sector_stats: pd.DataFrame, hi
             st.download_button("⬇️ Download picks (CSV)", p.to_csv(index=False).encode("utf-8"),
                                file_name="sector_picks.csv", mime="text/csv", key="srt_dl")
 
-    frag = getattr(st, "fragment", None)      # st.fragment needs streamlit >= 1.37; plain call otherwise
     (frag(_picks_ui) if frag else _picks_ui)()
-
-    st.markdown(
-        '<div style="font-size:0.65rem;color:#8b949e;margin-top:8px;">'
-        '<b>Phase</b>: Leading = 3M score ≥ 50 and 1M ≥ 3M; Weakening = ≥ 50 but 1M &lt; 3M; Improving = &lt; 50 and 1M ≥ 3M; '
-        'Lagging = &lt; 50 and 1M &lt; 3M. <b>Signal</b>: Confirmed when Phase and Direction agree. '
-        '<b>Alignment</b>: Tailwind = sector Rotating In and/or Leading; Headwind = Rotating Out and/or Lagging. '
-        'Trade levels are the frozen setup-plan levels when a plan exists, else the live scan levels. '
-        'All scores are the Sectors page proxies — see “How sector rotation is calculated”.</div>',
-        unsafe_allow_html=True)

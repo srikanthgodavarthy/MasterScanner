@@ -78,30 +78,24 @@ def test_kpis_and_html():
     assert k["top_sector"] == "IT"
     for needle in ("ROTATING IN", "EXECUTABLE", "NET FLOW"):
         assert needle in t.kpi_cards_html(k)
-    assert "LEADING" in t.phase_board_html(m)
-
+    
 
 def test_empty_inputs_are_safe():
     assert t.build_sector_master(pd.DataFrame()).empty
     assert t.build_sector_picks(pd.DataFrame(), pd.DataFrame()).empty
-    assert t.kpi_cards_html({}) == "" and t.phase_board_html(pd.DataFrame()) == ""
+    assert t.kpi_cards_html({}) == ""
 
 
-def test_rotation_map_axes_fit_outlier_pinned_and_labels_placed():
-    import numpy as np
-    import pytest
-    pytest.importorskip("plotly")
-    rng = np.random.default_rng(3)
-    names = [f"Sector{i:02d}" for i in range(22)]
-    m = pd.DataFrame({"Sector": names, "Mom3M": rng.normal(45, 6, 22), "Mom1M": rng.normal(50, 7, 22),
-                      "Direction": ["Rotating In"] * 22, "Action": ["BUY"] * 22, "Phase": ["Leading"] * 22,
-                      "Executable": rng.integers(0, 4, 22), "Actionable": rng.integers(0, 4, 22)})
-    m.loc[0, ["Mom3M", "Mom1M"]] = [98.0, 5.0]                       # far outlier (like Media)
-    fig = t.rotation_map_figure(m)
-    x = fig.data[0]
-    assert fig.layout.xaxis.range[1] < 100 and fig.data[0].marker.symbol[0] == "diamond"   # outlier pinned
-    assert max(x.x) <= fig.layout.xaxis.range[1]
-    pts = [{"name": n, "px": rng.random(), "py": rng.random(), "r": 6, "prio": i} for i, n in enumerate(names)]
-    pos = t._place_labels(pts)
-    assert 0 < len(pos) <= len(names)
-    assert t.rotation_map_figure(pd.DataFrame()) is None
+def test_phase_prefers_rrg_quadrant_and_falls_back_to_proxy():
+    stats, rot, seb, sem = _frames()
+    rrg = pd.DataFrame({"Sector": ["IT"], "Quadrant": ["Weakening"]})          # Pharma absent
+    m = t.build_sector_master(_df(), stats, pd.DataFrame(), rot, seb, sem, rrg=rrg).set_index("Sector")
+    assert m.loc["IT", "Phase"] == "Weakening"          # RRG wins over the 3M/1M proxy ("Leading")
+    assert m.loc["Pharma", "Phase"] == "Lagging"        # no RRG row -> proxy
+    assert m.loc["IT", "Signal"] == "Mixed"             # Weakening vs Rotating In disagree
+
+
+def test_compact_columns_are_a_subset_in_master_order():
+    assert set(t.COMPACT_COLUMNS) <= set(t.MASTER_COLUMNS)
+    assert t.COMPACT_COLUMNS == [c for c in t.MASTER_COLUMNS if c in t.COMPACT_COLUMNS]
+    assert "Phase" in t.GLOSSARY_HTML
