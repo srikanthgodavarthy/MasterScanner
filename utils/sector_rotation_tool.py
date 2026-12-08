@@ -355,6 +355,77 @@ GLOSSARY_HTML = (
 
 
 # ── streamlit renderer (streamlit imported lazily so the module is test-importable) ──
+# ── cell colouring for the sector table (pandas Styler; no matplotlib needed) ──
+_C_GREEN, _C_AMBER, _C_RED, _C_BLUE, _C_ORANGE = "#3fb950", "#d29922", "#f85149", "#58a6ff", "#f0883e"
+_LABEL_COLORS = {
+    "Phase":     {"Leading": _C_GREEN, "Improving": _C_BLUE, "Weakening": _C_AMBER, "Lagging": _C_RED},
+    "Signal":    {"Confirmed ↑": _C_GREEN, "Confirmed ↓": _C_RED, "Mixed": _C_AMBER},
+    "Direction": {"Rotating In": _C_GREEN, "Stable": _C_AMBER, "Rotating Out": _C_RED},
+    "Action":    {"BUY": _C_GREEN, "ACCUMULATE": _C_AMBER, "WATCH": _C_BLUE, "REDUCE": _C_ORANGE, "EXIT": _C_RED},
+}
+_SCORE_COLS = ("Strength", "Breadth", "Mom1M", "Mom3M", "Mom6M", "Rs55", "Rsi50", "Sma20", "Sma50",
+               "Sma100", "AdvancingPct", "AvgLeadership", "OppScore")      # 0-100: red -> amber -> green
+_SIGNED_COLS = ("Mom5D", "Mom20D", "AvgChg", "FlowToday", "Flow5D", "RankChg")  # green > 0 > red
+
+
+def _rgba(hex_color: str, alpha: float) -> str:
+    h = hex_color.lstrip("#")
+    return f"rgba({int(h[0:2], 16)},{int(h[2:4], 16)},{int(h[4:6], 16)},{alpha})"
+
+
+def _heat(v) -> str:
+    """0-100 score -> background tint: 0 red, 50 amber, 100 green (matches the Bearish <41 /
+    Neutral 41-60 / Bullish >60 bands used elsewhere on the page)."""
+    if v is None or pd.isna(v):
+        return ""
+    v = max(0.0, min(100.0, float(v)))
+    lo, hi, t = ((_C_RED, _C_AMBER, v / 50.0) if v <= 50 else (_C_AMBER, _C_GREEN, (v - 50.0) / 50.0))
+    a, b = lo.lstrip("#"), hi.lstrip("#")
+    mix = "#" + "".join(f"{round(int(a[i:i+2], 16) * (1 - t) + int(b[i:i+2], 16) * t):02x}" for i in (0, 2, 4))
+    return f"background-color:{_rgba(mix, 0.38)};color:#f0f6fc"
+
+
+def _signed(v) -> str:
+    if v is None or pd.isna(v) or float(v) == 0:
+        return "color:#8b949e"
+    return f"color:{_C_GREEN if float(v) > 0 else _C_RED};font-weight:600"
+
+
+def _label(col):
+    palette = _LABEL_COLORS[col]
+    def f(v):
+        c = palette.get(v)
+        return f"background-color:{_rgba(c, 0.22)};color:{c};font-weight:700" if c else ""
+    return f
+
+
+def _count(color):
+    def f(v):
+        if v is None or pd.isna(v) or int(v) == 0:
+            return "color:#586274"
+        return f"background-color:{_rgba(color, 0.28)};color:{color};font-weight:700"
+    return f
+
+
+def style_master(d: pd.DataFrame):
+    """pandas Styler for the sector table: tinted Phase/Signal/Direction/Action chips, red-amber-green
+    heat on every 0-100 score, green/red text on signed numbers, highlighted Exec/Act counts."""
+    sty = d.style
+    cell = getattr(sty, "map", None) or sty.applymap          # Styler.map needs pandas >= 2.1
+    present = set(d.columns)
+    for col in _LABEL_COLORS:
+        if col in present:
+            sty = cell(_label(col), subset=[col])
+            cell = getattr(sty, "map", None) or sty.applymap
+    for cols, fn in ((_SCORE_COLS, _heat), (_SIGNED_COLS, _signed),
+                     (("Executable",), _count(_C_GREEN)), (("Actionable",), _count(_C_AMBER))):
+        sub = [c for c in cols if c in present]
+        if sub:
+            sty = cell(fn, subset=sub)
+            cell = getattr(sty, "map", None) or sty.applymap
+    return sty
+
+
 def _master_display(master: pd.DataFrame) -> pd.DataFrame:
     d = master.copy()
     d["RankChg"] = d["RankChg"].map(lambda v: None if v is None or pd.isna(v) else int(v))
@@ -383,17 +454,17 @@ def render_sector_rotation_tool(df: pd.DataFrame, sector_stats: pd.DataFrame, hi
 
     def _table_ui():
         st.markdown('<div class="sr-panel-title" style="margin-top:16px;">SECTOR TABLE '
-                    '<span style="color:#8b949e;font-weight:400;">— tap a header to sort</span></div>',
+                    '<span style="color:#8b949e;font-weight:400;">— tap a header to sort · scores shade red → amber → green</span></div>',
                     unsafe_allow_html=True)
         show_all = st.checkbox("Show all metrics (breadth, 5D/20D momentum, flow 5D, leadership …)", value=False,
                                key="srt_all_cols")
         cc = st.column_config
-        score = lambda label, help_=None: cc.ProgressColumn(label, min_value=0, max_value=100, format="%.0f", help=help_)
+        score = lambda label, help_=None: cc.NumberColumn(label, format="%.0f", help=help_)
         st.dataframe(
-            _master_display(master), hide_index=True, width="stretch", key="srt_master",
+            style_master(_master_display(master)), hide_index=True, width="stretch", key="srt_master",
             column_order=None if show_all else COMPACT_COLUMNS,
             column_config={
-                "Sector": cc.TextColumn("Sector", pinned=True), "Stocks": cc.NumberColumn("Stocks", format="%d"),
+                "Sector": cc.TextColumn("Sector", pinned=True, width="medium"), "Stocks": cc.NumberColumn("Stocks", format="%d"),
                 "Phase": cc.TextColumn("Phase", help="RRG quadrant (relative strength vs Nifty); score-based proxy if price history is unavailable"),
                 "Signal": cc.TextColumn("Signal", help="Confirmed = Phase and Direction agree; Mixed = they disagree"),
                 "Direction": cc.TextColumn("Direction"), "Action": cc.TextColumn("Action"),

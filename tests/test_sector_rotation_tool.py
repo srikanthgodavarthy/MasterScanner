@@ -99,3 +99,18 @@ def test_compact_columns_are_a_subset_in_master_order():
     assert set(t.COMPACT_COLUMNS) <= set(t.MASTER_COLUMNS)
     assert t.COMPACT_COLUMNS == [c for c in t.MASTER_COLUMNS if c in t.COMPACT_COLUMNS]
     assert "Phase" in t.GLOSSARY_HTML
+
+
+def test_style_master_colours_labels_scores_and_signs():
+    m = _master()
+    html = t.style_master(t._master_display(m)).to_html()
+    assert "rgba(63,185,80" in html and "rgba(248,81,73" in html          # green + red chips present
+    assert t._heat(0).startswith("background-color:rgba(248,81,73")       # 0 -> pure red tint
+    assert t._heat(10).startswith("background-color:rgba(24")             # 10 -> still red-dominant
+    assert t._heat(100).startswith("background-color:rgba(63,185,80")     # 100 -> pure green tint
+    assert "210,153,34" in t._heat(50) and t._heat(None) == ""
+    assert "#3fb950" in t._signed(2.5) and "#f85149" in t._signed(-1) and "#8b949e" in t._signed(0)
+    assert t._label("Phase")("Leading").endswith("font-weight:700") and t._label("Phase")("n/a") == ""
+    assert t._count("#3fb950")(0).startswith("color:#586274")
+    # only columns that are present get styled (compact view / missing metrics must not raise)
+    t.style_master(t._master_display(m)[["Sector", "Phase", "Strength"]]).to_html()
