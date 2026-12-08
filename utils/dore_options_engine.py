@@ -484,6 +484,16 @@ class DoreOptionsSettings:
     w_premium_quality:    float = 10.0
     w_expiry_suitability: float = 5.0
 
+    # [2026-12-08] Sector strength tilt. The Sectors page's RotationStrength (0-100, breadth + momentum) for
+    # the stock's sector adds up to +/- sector_strength_max_adj confidence points: linear around
+    # sector_strength_neutral (0 at neutral, so the book's average confidence and the 75 bar keep their
+    # calibration), sign-flipped for PE plans (a weak sector supports a put). Not a gate. Sectors with fewer
+    # than sector_strength_min_stocks scanned names get no tilt. Indices have no sector -> never tilted.
+    enable_sector_strength:     bool  = True
+    sector_strength_max_adj:    float = 5.0
+    sector_strength_neutral:    float = 50.0
+    sector_strength_min_stocks: int   = 3
+
     # [Fix, 2026-09-09, SG report] The weights above put 55% of the
     # final score on sig.setup_conviction + sig.entry_quality — both
     # pass-throughs from utils.scanner_engine.score_stock()'s equity
@@ -931,6 +941,14 @@ class MasterScannerSignal:
     # (validate_premium falls back to expected_move).
     atr_expected_move:      float = 0.0
 
+    # [2026-12-08] Sector strength (Sectors page RotationStrength) -- pass-through from the scan row,
+    # annotated once per cycle by utils.sector_strength.attach_sector_strength(). None = unavailable.
+    sector:                 str             = ""
+    sector_strength:        Optional[float] = None
+    sector_direction:       str             = ""
+    sector_rank:            Optional[int]   = None
+    sector_stocks:          int             = 0
+
     @staticmethod
     def from_scan_row(
         row: dict,
@@ -1037,6 +1055,11 @@ class MasterScannerSignal:
             cv4_smc_evidence_tier=(int(row["CV4_SMC_EvidenceTier"]) if row.get("CV4_SMC_EvidenceTier") is not None else None),
             cv4_smc_state=(str(row["CV4_SMC_State"]) if row.get("CV4_SMC_State") is not None else None),
             cv4_smc_fvg_retest=(str(row["CV4_SMC_FvgRetest"]) if row.get("CV4_SMC_FvgRetest") is not None else None),
+            sector=str(row.get("Sector") or ""),
+            sector_strength=(float(row["SectorStrength"]) if row.get("SectorStrength") is not None else None),
+            sector_direction=str(row.get("SectorDirection") or ""),
+            sector_rank=(int(row["SectorRank"]) if row.get("SectorRank") is not None else None),
+            sector_stocks=int(row.get("SectorStocks") or 0),
         )
         sig.setup_type, sig.setup_conviction, _setup_scores = setup_aware_conviction(sig)
         sig.pullback_score     = _setup_scores[SETUP_PULLBACK]
@@ -2174,6 +2197,12 @@ class OptionTradePlan:
     # definition, components and why it is non-gating. level is NONE |
     # WATCH | BLAST. None when disabled or when the detector failed.
     gamma_blast:              Optional[dict] = None
+
+    # [2026-12-08] Sector strength tilt applied to confidence_score (points; 0.0 when unavailable/off).
+    sector:                   Optional[str]   = None
+    sector_strength:          Optional[float] = None
+    sector_direction:         Optional[str]   = None
+    sector_adj:               float           = 0.0
 
     @property
     def structural_available(self) -> bool:
@@ -4255,6 +4284,15 @@ def compute_dore_trade_plan(
 
     expiry_suit = _expiry_suitability(dte, candidates[_primary_label].probability_of_profit)
     score = final_score(sig, mom, primary_oi_quality, expiry_suit, primary_premium_quality, settings)
+    # [2026-12-08] Sector strength tilt -- additive, direction-aware, zero at neutral (see settings docstring).
+    sector_adj = 0.0
+    if settings.enable_sector_strength and not is_index_symbol(sig.symbol):
+        from utils.sector_strength import sector_tilt
+        sector_adj = sector_tilt(sig.sector_strength, bullish=(dir_ == CE),
+                                 max_adj=settings.sector_strength_max_adj,
+                                 neutral=settings.sector_strength_neutral,
+                                 stocks=sig.sector_stocks, min_stocks=settings.sector_strength_min_stocks)
+        score = round(max(0.0, min(100.0, score + sector_adj)), 1)
 
     # [PCR conflict -> forced demotion, indices only, 2026-09-16, SG
     # request] Reviewed SMC vs. PCR as candidates for "senior" signal:
@@ -4523,6 +4561,10 @@ def compute_dore_trade_plan(
         technical_recommendation=technical_recommendation,
         risk_reward_ratio=primary.risk_reward_ratio,
         setup_type=sig.setup_type,
+        sector=sig.sector or None,
+        sector_strength=sig.sector_strength,
+        sector_direction=sig.sector_direction or None,
+        sector_adj=sector_adj,
         pullback_score=sig.pullback_score,
         breakout_score=sig.breakout_score,
         continuation_score=sig.continuation_score,

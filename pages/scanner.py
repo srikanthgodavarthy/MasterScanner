@@ -4407,7 +4407,25 @@ def _dore_options_plan_table_html(df: pd.DataFrame, scan_time=None) -> str:
         return (f'<span title="{tooltip}" style="cursor:help;color:var(--muted);font-size:12px;'
                 f'margin-right:6px;white-space:nowrap;">\u26a1 watch {_fmt_score(gb.get("score"))}</span>')
 
-    headers = ["Symbol", "Direction", "Source", "Primary Strike", "Confidence", "Trigger", "IV", "Notes", "Plan",
+    def _fmt_sector(r) -> str:
+        """[2026-12-08] Sector strength (Sectors-page RotationStrength) and the confidence points it added.
+        '--' when unavailable (plan loaded from the DB, sector too small, or the feature is off)."""
+        import html as _html
+        sec, stren = r.get("sector"), r.get("sector_strength")
+        if not sec or stren is None or pd.isna(stren):
+            return '<span style="color:var(--muted);">--</span>'
+        stren = float(stren)
+        adj = r.get("sector_adj")
+        adj = 0.0 if adj is None or pd.isna(adj) else float(adj)
+        col = "#3fb950" if stren >= 60 else "#d29922" if stren >= 40 else "#f85149"
+        arrow = {"Rotating In": "\u2191", "Rotating Out": "\u2193"}.get(str(r.get("sector_direction") or ""), "")
+        tip = _html.escape(f"{sec}: sector strength {stren:.0f}/100 {r.get('sector_direction') or ''}".strip()
+                           + f" | confidence {adj:+.1f} pts")
+        adj_txt = f' <span style="color:var(--muted);font-size:11px;">({adj:+.1f})</span>' if adj else ""
+        return (f'<span title="{tip}" style="cursor:help;white-space:nowrap;">{_html.escape(str(sec))} '
+                f'<span style="color:{col};font-weight:700;">{stren:.0f}{arrow}</span>{adj_txt}</span>')
+
+    headers = ["Symbol", "Direction", "Source", "Sector", "Primary Strike", "Confidence", "Trigger", "IV", "Notes", "Plan",
                "Current Premium", "Entry Zone", "Stop Loss", "Target 1", "Target 2", "Saved Entry / Drift %",
                "POP %", "Expiry", "DTE"]
 
@@ -4429,6 +4447,7 @@ def _dore_options_plan_table_html(df: pd.DataFrame, scan_time=None) -> str:
             f'<td style="font-weight:700;">{_tv_link(r.get("symbol", "—"))}</td>',
             f'<td style="color:{dir_color};font-weight:700;">{_fmt_text(direction)}</td>',
             f'<td>{_fmt_source(r)}</td>',
+            f'<td>{_fmt_sector(r)}</td>',
             f'<td style="font-weight:700;">{strike_disp}</td>',
             f'<td style="white-space:nowrap;"><span style="color:{conf_color};font-weight:700;">'
             f'{conf_dot} {_fmt_score(conf)}</span></td>',

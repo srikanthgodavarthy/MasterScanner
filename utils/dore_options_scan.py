@@ -428,6 +428,22 @@ def top_dore_trade_plans(
     settings = _load_settings(cfg)
     iv_lookup = iv_lookup or {}
 
+    # [2026-12-08] Sector strength: one number per sector (Sectors page RotationStrength) annotated onto every
+    # live_pool row once per cycle; compute_dore_trade_plan() turns it into a bounded confidence tilt.
+    # Fail-soft -- on any problem rows just carry no SectorStrength and DORE behaves exactly as before.
+    if settings.enable_sector_strength:
+        try:
+            _hist = None
+            try:
+                from utils.supabase_client import load_sector_snapshot_history
+                _hist = load_sector_snapshot_history(days=60)
+            except Exception:
+                _hist = None
+            from utils.sector_strength import attach_sector_strength
+            attach_sector_strength(live_pool, _hist)
+        except Exception:
+            logger.exception("DORE sector strength annotation failed (non-fatal)")
+
     squeeze_release_symbols = set(squeeze_release_symbols or ())
     always_include = set(open_plan_symbols or ()) | squeeze_release_symbols
     stock_symbols = _shortlist_for_option_chain(
