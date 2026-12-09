@@ -1535,6 +1535,7 @@ def _conflict_sweep_break_modifier(smc_state, settings: Optional[dict] = None) -
 CV4_LEGACY_DEFAULTS = {
     "cv4_legacy_ls_rs_momentum":        False,  # True: rs_momentum also scored in Leadership RS (+3)
     "cv4_legacy_ls_regime":             False,  # True: nifty regime also scored in Leadership Market/Sector (+7)
+    "cv4_legacy_ls_market_sector":      False,  # True: Market/Sector scored from stock-vs-sector RS (duplicate of rs_sector) instead of WEEKLY SECTOR STRENGTH
     "cv4_legacy_ls_trend_overlap":      False,  # True: trend_up(6)+ema_alignment(6) double-count EMA20>EMA50
     "cv4_legacy_cv_volume":             False,  # True: today's volume also scored in Conviction (+10)
     "cv4_legacy_cv_cci":                False,  # True: CCI recovery/rising also scored in Conviction Setup (+3)
@@ -1550,6 +1551,11 @@ _CV_VOLUME_PTS, _CV_CCI_PTS = 10, 3
 # beat every read below the median (and equalled a 59th-percentile read).
 SECTOR_MISSING_RS_PTS_DEFAULT  = 3
 SECTOR_MISSING_MKT_PTS_DEFAULT = 2
+
+# Weekly sector strength (0-100) -> Leadership Market/Sector points (live budget 8): >=65 -> 8, >=50 -> 5,
+# >=40 -> 2, else 0. Chosen to reproduce the old rs_vs_sector ladder's pay-out shape (8 for the top ~29%,
+# 5 for ~20%, 2 for ~11%, 0 for the bottom ~40%) when strength is roughly uniform around 50.
+WEEKLY_SECTOR_STRENGTH_LADDER = ((65.0, 8), (50.0, 5), (40.0, 2))
 _SECTOR_MISSING_LEGACY_RS_PTS, _SECTOR_MISSING_LEGACY_MKT_PTS = 5, 4
 
 
@@ -1835,7 +1841,19 @@ def _leadership_v4(r: "BarResult", smc_state=None, swing_label: Optional[str] = 
     #   old cutoff 0.00 -> rsec > -0.0533 (59.6% pass rate)
     # Same caveat as _leadership(): distribution-matched, not yet
     # backtest-validated against outcomes.
-    if r.rs_sector_available:
+    # [2026-12-08] This component was a second scoring of rs_vs_sector (already 10 pts inside Relative
+    # Strength: one variable paid up to 18 pts). It now scores the sector's OWN weekly strength -- weekly RRG
+    # of the sector benchmark vs Nifty as of the last completed week (utils/sector_weekly.py; same maths as the
+    # Sectors page). Same 8-pt live budget (nominal 15 less the 7 that moved to Conviction) and the same
+    # ~29% / ~20% / ~11% / ~40% pay-out shape as the old ladder, so k_ls and the tier floors are unchanged.
+    # Weekly data unavailable -> falls back to the old rs_vs_sector ladder, then to the missing-data credit.
+    # cv4_legacy_ls_market_sector=True restores the old behaviour outright.
+    if not _legacy(settings, "cv4_legacy_ls_market_sector") and getattr(r, "sector_weekly_available", False):
+        ws = r.sector_weekly_strength
+        if   ws >= WEEKLY_SECTOR_STRENGTH_LADDER[0][0]:  mkt += WEEKLY_SECTOR_STRENGTH_LADDER[0][1]
+        elif ws >= WEEKLY_SECTOR_STRENGTH_LADDER[1][0]:  mkt += WEEKLY_SECTOR_STRENGTH_LADDER[1][1]
+        elif ws >= WEEKLY_SECTOR_STRENGTH_LADDER[2][0]:  mkt += WEEKLY_SECTOR_STRENGTH_LADDER[2][1]
+    elif r.rs_sector_available:
         if r.rs_vs_sector > 0.0441:
             mkt += 8
         elif r.rs_vs_sector > -0.0168:

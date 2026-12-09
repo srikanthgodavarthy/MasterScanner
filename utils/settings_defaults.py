@@ -171,6 +171,7 @@ DEFAULTS = {
     # page supplies the same fallbacks locally and only emits them once set.
     "cv4_legacy_ls_rs_momentum":        False,
     "cv4_legacy_ls_regime":             False,
+    "cv4_legacy_ls_market_sector":      False,
     "cv4_legacy_ls_trend_overlap":      False,
     "cv4_legacy_cv_volume":             False,
     "cv4_legacy_cv_cci":                False,

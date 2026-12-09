@@ -131,9 +131,11 @@ def build_factors(settings: Optional[dict] = None) -> list[tuple]:
     base = {"rs_sector_available": True, "rs_vs_sector": -1.0}
     bands = ", ".join(f"{t} → +{gain(col, {'rs_sector_available': True, 'rs_vs_sector': v}, base)}"
                       for t, v in ((">0.044", 0.05), (">-0.017", 0.0), (">-0.053", -0.04)))
-    add(col, "Market/Sector Leadership", PURPLE,
-        "Sector standing (RS vs sector, percentile-matched bands)\n"
-        f"{bands}; sector data missing → +{p(col, rs_sector_available=False) - p(col, **base)}\n"
+    wk = ", ".join(f"{t} → +{gain(col, {'sector_weekly_available': True, 'sector_weekly_strength': v, 'rs_sector_available': True, 'rs_vs_sector': -1.0}, {'sector_weekly_available': True, 'sector_weekly_strength': 0.0, 'rs_sector_available': True, 'rs_vs_sector': -1.0})}"
+                   for t, v in ((">=65", 70.0), (">=50", 55.0), (">=40", 45.0)))
+    add(col, "Weekly Sector Strength", PURPLE,
+        "The sector's own weekly strength (weekly RRG vs Nifty, last completed week; same maths as the Sectors page)\n"
+        f"{wk}; weekly data missing → falls back to stock-vs-sector RS ({bands}), then +{p(col, rs_sector_available=False) - p(col, **base)}\n"
         + (f"Market regime aligned with trend → +{reg}\n" if reg else "Market regime is no longer scored here (Conviction owns it)")
         + ("\n" + ls_note.strip() if ls_note else ""))
 

@@ -378,6 +378,12 @@ class BarResult:
     # used by pillar_engine.l_sector_leadership_note.
     rs_vs_sector:       float = 0.0      # weighted composite RS vs sector benchmark (or 0.0 if unavailable)
     rs_sector_available: bool = False    # True only if a real sector benchmark series was used
+    # [2026-12-08] Weekly sector strength (Leadership's Market/Sector component). Weekly RRG of the sector
+    # benchmark vs Nifty as of the last COMPLETED week (causal). Unavailable -> defaults below.
+    sector_weekly_available: bool = False
+    sector_weekly_rr:    float = 100.0   # weekly RS-Ratio  (100 = neutral)
+    sector_weekly_rm:    float = 100.0   # weekly RS-Momentum (100 = neutral)
+    sector_weekly_strength: float = 50.0 # 0-100 (50 = neutral)
     rs_consistency:     float = 0.0      # 0-1: how directionally aligned rs1/rs3/rs6 are (vs Nifty)
     rs_momentum:        float = 0.0      # rs_composite(now) - rs_composite(~10 bars ago); improving RS
     trend_freshness:    int   = 0        # 0-100: 100=brand-new cross, decays with age
@@ -534,6 +540,8 @@ class IndicatorArrays:
     _adx_arr:  np.ndarray = None
     _nifty_arr: np.ndarray = None
     _sector_arr: np.ndarray = None   # None when no sector benchmark available (see sector_aligned)
+    _sector_w_rr: np.ndarray = None  # weekly sector RS-Ratio per bar (NaN until enough weeks); None = unavailable
+    _sector_w_rm: np.ndarray = None  # weekly sector RS-Momentum per bar
     # Per-bar Nifty regime code, aligned to this symbol's own bar index:
     # 1=bull, -1=bear, 0=neutral. None for the live scanner (single "as of
     # now" read stays in params.nifty_regime_val, its original behaviour,
@@ -757,6 +765,17 @@ def build_indicators(
     _adx_arr  = adx_s.values.astype(np.float32)
     _nifty_arr = nifty_aligned.values.astype(np.float32)
     _sector_arr = sector_aligned.values.astype(np.float32) if sector_aligned is not None else None
+    # [2026-12-08] Weekly sector strength (causal, last completed week) -- same RRG maths as the Sectors page.
+    _sector_w_rr = _sector_w_rm = None
+    if sector_aligned is not None:
+        try:
+            from utils.sector_weekly import weekly_sector_rrg_daily
+            _wk = weekly_sector_rrg_daily(sector_aligned, nifty_aligned)
+            if _wk is not None:
+                _sector_w_rr = _wk["rr"].values.astype(np.float64)
+                _sector_w_rm = _wk["rm"].values.astype(np.float64)
+        except Exception:
+            _sector_w_rr = _sector_w_rm = None
 
     # PERF-6: the remaining series compute_bar() reads by index every bar.
     # squeeze_series is bool; keep it bool (not float) to skip a cast.
@@ -787,6 +806,7 @@ def build_indicators(
         _e9_arr=_e9_arr, _e21_arr=_e21_arr,
         _atr_arr=_atr_arr, _vol_arr=_vol_arr, _vavg_arr=_vavg_arr,
         _adx_arr=_adx_arr, _nifty_arr=_nifty_arr, _sector_arr=_sector_arr,
+        _sector_w_rr=_sector_w_rr, _sector_w_rm=_sector_w_rm,
         _nifty_regime_arr=_nifty_regime_arr,
         _o_arr=_o_arr, _rsi_arr=_rsi_arr, _atr_sma20_arr=_atr_sma20_arr,
         _atr_sma_comp_arr=_atr_sma_comp_arr, _cloud_top_arr=_cloud_top_arr,
@@ -1351,6 +1371,18 @@ def compute_bar(
         rs_vs_sector = rs1_sec * 0.15 + rs3_sec * 0.50 + rs6_sec * 0.25 + rs_w_sec * 0.10
     else:
         rs_vs_sector = 0.0
+
+    # ── Weekly sector strength (Leadership Market/Sector component) ─────
+    sector_weekly_available = False
+    sector_weekly_rr = sector_weekly_rm = 100.0
+    sector_weekly_strength = 50.0
+    if ia._sector_w_rr is not None and i < len(ia._sector_w_rr):
+        _rr, _rm = float(ia._sector_w_rr[i]), float(ia._sector_w_rm[i])
+        if np.isfinite(_rr) and np.isfinite(_rm):
+            from utils.sector_weekly import strength_from_rrg
+            sector_weekly_available = True
+            sector_weekly_rr, sector_weekly_rm = _rr, _rm
+            sector_weekly_strength = strength_from_rrg(_rr, _rm)
 
     # ── RS Consistency — Leadership redesign ───────────────────────
     # How directionally aligned rs1/rs3/rs6 (vs Nifty) are with each other.
@@ -2595,6 +2627,10 @@ def compute_bar(
         rs_composite        = round(rs_composite, 4),
         rs_vs_sector         = round(rs_vs_sector, 4),
         rs_sector_available  = rs_sector_available,
+        sector_weekly_available = sector_weekly_available,
+        sector_weekly_rr     = round(sector_weekly_rr, 3),
+        sector_weekly_rm     = round(sector_weekly_rm, 3),
+        sector_weekly_strength = round(sector_weekly_strength, 1),
         rs_consistency       = round(rs_consistency, 4),
         rs_momentum          = round(rs_momentum, 4),
         fresh_base_breakout = fresh_base_breakout,
