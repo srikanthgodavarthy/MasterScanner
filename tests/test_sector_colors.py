@@ -50,20 +50,13 @@ def _rrg():
     ])
 
 
-def test_rrg_figure_uses_sector_colours_light_lines_and_dark_arrows():
-    import pages.sectors as pg
-    fig = pg._build_rrg_figure(_rrg())
-    by_sector = {}
-    for t in fig.data:
-        by_sector.setdefault(t.legendgroup, []).append(t)
-    assert set(by_sector) == {"IT", "Cement"}
-    for sector, (trail, arrow, dot) in by_sector.items():
-        base = sector_color(sector)
-        assert trail.line.color == with_alpha(base, 0.38)                       # lighter line
-        assert arrow.marker.symbol == "arrow" and arrow.marker.color == darken(base, 0.40)   # darker arrowhead
-        assert _lum(arrow.marker.color) < _lum(base)
-        assert dot.marker.color == base                                         # end dot = sector colour
-    # quadrant is still readable: ring round the end dot carries the quadrant colour
-    assert by_sector["IT"][2].marker.line.color == pg._RRG_QUADRANT_STYLE["Leading"]["color"]
-    assert by_sector["Cement"][2].marker.line.color == pg._RRG_QUADRANT_STYLE["Lagging"]["color"]
-    assert by_sector["IT"][0].line.color != by_sector["Cement"][0].line.color
+def test_rrg_payload_carries_sector_colour_and_quadrant_palette():
+    from utils.rrg_embed import RRG_QUADRANTS, build_rrg_payload
+    rrg = _rrg()
+    rrg["Distance"] = [1.0, 2.0]; rrg["RsRatio"] = [101.0, 98.0]; rrg["RsMomentum"] = [101.0, 98.0]
+    p = build_rrg_payload(rrg)
+    by = {s["name"]: s for s in p["sectors"]}
+    assert by["IT"]["color"] == sector_color("IT") and by["Cement"]["color"] == sector_color("Cement")
+    assert by["IT"]["color"] != by["Cement"]["color"]
+    assert by["IT"]["quadrant"] == "Leading" and by["Cement"]["prev"] == "Improving"
+    assert set(p["quadrants"]) == set(RRG_QUADRANTS) == {"Leading", "Weakening", "Lagging", "Improving"}

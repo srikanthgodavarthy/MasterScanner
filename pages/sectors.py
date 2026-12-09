@@ -27,12 +27,12 @@ there — no double-fetch when both pages are visited in the same session.
 import logging
 
 import pandas as pd
-import plotly.graph_objects as go
 import streamlit as st
+import streamlit.components.v1 as components
 
 from utils.time_utils import now_ist as _now_ist, today_ist, IST as _IST
 from utils.sector_map import build_sector_stats
-from utils.sector_colors import sector_color, with_alpha, darken
+from utils.rrg_embed import build_rrg_payload, rrg_embed_html, sector_day_change
 from utils.pct_change import freshen_scan_df as _freshen_scan_df
 
 logger = logging.getLogger(__name__)
@@ -45,14 +45,6 @@ _SR_SECTOR_ICON = {
     "Metals": "⛏️", "Oil & Gas": "🛢️", "Defence": "🛡️", "Cement": "🧱",
     "Telecom": "📡", "Diversified": "🔀", "Capital Goods": "🏭",
     "Consumer Durables": "🛋️",
-}
-
-_RRG_QUADRANT_STYLE = {
-    # colour, background tint, corner label
-    "Leading":   {"color": "#3fb950", "fill": "rgba(63,185,80,0.07)",   "label": "LEADING"},
-    "Weakening": {"color": "#d29922", "fill": "rgba(210,153,34,0.07)",  "label": "WEAKENING"},
-    "Lagging":   {"color": "#f85149", "fill": "rgba(248,81,73,0.07)",   "label": "LAGGING"},
-    "Improving": {"color": "#58a6ff", "fill": "rgba(88,166,255,0.07)",  "label": "IMPROVING"},
 }
 
 _SR_CSS = """
@@ -109,74 +101,19 @@ table.sr-act-table td:nth-child(4), table.sr-act-table td:nth-child(5) { text-al
 """
 
 
-def _build_rrg_figure(rrg_df: pd.DataFrame, selected_sectors: list[str] | None = None) -> go.Figure:
-    """Relative Rotation Graph: one trail per sector around the (100, 100)
-    crosshair. x = RS-Ratio, y = RS-Momentum (see utils.sector_rotation.
-    compute_sector_rrg — a JdK-inspired proxy, not the licensed RRG feed)."""
-    fig = go.Figure()
-    df = rrg_df if rrg_df is not None else pd.DataFrame()
-    if selected_sectors:
-        df = df[df["Sector"].isin(selected_sectors)]
-
-    devs = [0.0]
-    for trail in df["Trail"] if not df.empty else []:
-        for pt in trail:
-            devs += [abs(pt["rs_ratio"] - 100.0), abs(pt["rs_momentum"] - 100.0)]
-    half = max(3.0, max(devs) * 1.15 + 0.5)          # symmetric around (100, 100)
-    lo, hi = 100.0 - half, 100.0 + half
-
-    for q, st_ in _RRG_QUADRANT_STYLE.items():
-        x0, x1 = (100.0, hi) if q in ("Leading", "Weakening") else (lo, 100.0)
-        y0, y1 = (100.0, hi) if q in ("Leading", "Improving") else (lo, 100.0)
-        fig.add_shape(type="rect", x0=x0, x1=x1, y0=y0, y1=y1, fillcolor=st_["fill"],
-                      line={"width": 0}, layer="below")
-        fig.add_annotation(x=(hi - 0.02 * half) if x1 == hi else (lo + 0.02 * half),
-                           y=(hi - 0.03 * half) if y1 == hi else (lo + 0.03 * half),
-                           text=st_["label"], showarrow=False, font={"color": st_["color"], "size": 11},
-                           xanchor="right" if x1 == hi else "left",
-                           yanchor="top" if y1 == hi else "bottom")
-    fig.add_hline(y=100.0, line={"color": "#3a4660", "dash": "dash", "width": 1})
-    fig.add_vline(x=100.0, line={"color": "#3a4660", "dash": "dash", "width": 1})
-
-    for _, r in df.iterrows():
-        trail = r["Trail"]
-        xs = [p["rs_ratio"] for p in trail]
-        ys = [p["rs_momentum"] for p in trail]
-        qcolor = _RRG_QUADRANT_STYLE.get(r["Quadrant"], {"color": "#8b949e"})["color"]
-        color = sector_color(r["Sector"])                # [2026-12-08] one colour per sector, not per quadrant
-        trail_line, trail_dot, arrow_col = with_alpha(color, 0.38), with_alpha(color, 0.55), darken(color, 0.40)
-        hover = [
-            f"<b>{r['Sector']}</b><br>{r['PrevQuadrant']} → {r['Quadrant']}<br>"
-            f"RS-Ratio: {p['rs_ratio']:.2f}<br>RS-Momentum: {p['rs_momentum']:.2f}<br>"
-            f"Stocks: {int(r['StockCount'])}<br>{p['date']}"
-            for p in trail
-        ]
-        fig.add_trace(go.Scatter(x=xs, y=ys, mode="lines+markers", name=r["Sector"], legendgroup=r["Sector"],
-                                 line={"color": trail_line, "width": 1.2}, marker={"size": 4, "color": trail_dot},
-                                 text=hover, hoverinfo="text", showlegend=False))
-        if len(trail) >= 2:   # arrowhead on the final segment, pointing along its direction
-            fig.add_trace(go.Scatter(x=xs[-2:], y=ys[-2:], mode="markers", legendgroup=r["Sector"],
-                                     marker={"symbol": "arrow", "size": [0, 14], "color": arrow_col,
-                                             "angleref": "previous"},
-                                     hoverinfo="skip", showlegend=False))
-        fig.add_trace(go.Scatter(x=[xs[-1]], y=[ys[-1]], mode="markers+text", legendgroup=r["Sector"],
-                                 marker={"size": 10, "color": color, "line": {"color": qcolor, "width": 2}},
-                                 text=[r["Sector"]], textposition="top center",
-                                 textfont={"color": "#e6edf3", "size": 10},
-                                 hovertext=[hover[-1]], hoverinfo="text", showlegend=False))
-
-    fig.update_layout(
-        height=560, margin={"l": 40, "r": 20, "t": 10, "b": 40},
-        paper_bgcolor="#111826", plot_bgcolor="#111826", font={"color": "#c9d1d9"},
-        xaxis={"title": "RS-Ratio (relative strength vs Nifty 50)", "range": [lo, hi],
-               "gridcolor": "#1e293b", "zeroline": False},
-        yaxis={"title": "RS-Momentum", "range": [lo, hi], "gridcolor": "#1e293b", "zeroline": False},
-    )
-    return fig
+def _embed_html(html: str, height: int) -> None:
+    """Embed a self-contained HTML document. st.iframe is the supported API (st.components.v1.html is
+    deprecated and slated for removal); older Streamlit builds fall back to the components call."""
+    if hasattr(st, "iframe"):
+        st.iframe(html, height=height)
+    else:
+        components.html(html, height=height, scrolling=False)
 
 
 def _render_rrg_section(df_aug: pd.DataFrame, default_rrg: pd.DataFrame | None = None) -> None:
-    """Relative Rotation Graph panel: controls, chart, 4-column quadrant strip."""
+    """Relative Rotation Graph panel. Timeframe / trail length recompute the RRG on the server; everything else
+    (sector checkboxes, Fit / Center / Max, zoom, Play, labels, colour mode) runs in the browser inside one
+    embedded Plotly.js component, so it never triggers a Streamlit rerun. See utils/rrg_embed.py."""
     from utils.sector_rotation import compute_sector_rrg
 
     st.markdown('<div class="sr-panel-title" style="font-size:0.9rem;margin-top:16px;">'
@@ -184,15 +121,14 @@ def _render_rrg_section(df_aug: pd.DataFrame, default_rrg: pd.DataFrame | None =
                 '<div style="font-size:0.7rem;color:#8b949e;margin-bottom:6px;">'
                 'Equal-weighted sector composites vs Nifty 50, z-score normalised around 100 &mdash; a '
                 'JdK-inspired proxy built from constituent closes, not a live sectoral index feed. '
-                'Clockwise rotation: Improving &rarr; Leading &rarr; Weakening &rarr; Lagging.</div>',
+                'x = RS-Ratio, y = RS-Momentum. Clockwise rotation: Improving &rarr; Leading &rarr; '
+                'Weakening &rarr; Lagging.</div>',
                 unsafe_allow_html=True)
 
     def _body():
-        c1, c2, c3, c4 = st.columns([1, 1.3, 1.6, 2])
+        c1, c2, _ = st.columns([1, 1.3, 3])
         tf_label = c1.radio("Timeframe", ["Weekly", "Daily"], horizontal=True, key="rrg_tf")
         trail_len = c2.slider("Trail points", 3, 10, 5, key="rrg_trail")
-        quads = c3.multiselect("Quadrants", list(_RRG_QUADRANT_STYLE), default=list(_RRG_QUADRANT_STYLE),
-                               key="rrg_quads")
         if default_rrg is not None and tf_label == "Weekly" and trail_len == 5:
             rrg_df = default_rrg             # same weekly/5-point read the sector table's Phase uses
         else:
@@ -202,30 +138,8 @@ def _render_rrg_section(df_aug: pd.DataFrame, default_rrg: pd.DataFrame | None =
             st.caption("RRG needs per-stock price history and the Nifty benchmark — not enough data yet "
                        "(run a scan, or wait for history to accumulate).")
             return
-        focus = c4.multiselect("Focus sectors (empty = all)", sorted(rrg_df["Sector"]), key="rrg_focus")
-        view = rrg_df[rrg_df["Quadrant"].isin(quads)] if quads else rrg_df.iloc[0:0]
-        if focus:
-            view = view[view["Sector"].isin(focus)]
-        if view.empty:
-            st.caption("No sectors match the selected quadrants / focus.")
-            return
-        st.plotly_chart(_build_rrg_figure(view), width="stretch", config={"displayModeBar": False})
-
-        cols = st.columns(4)
-        for col, q in zip(cols, ("Leading", "Weakening", "Lagging", "Improving")):
-            sty = _RRG_QUADRANT_STYLE[q]
-            g = view[view["Quadrant"] == q]
-            rows = "".join(
-                f'<div class="sr-flow-row"><span><span style="display:inline-block;width:9px;height:9px;border-radius:50%;'
-                f'background:{sector_color(r["Sector"])};margin-right:6px;"></span>'
-                f'{_SR_SECTOR_ICON.get(r["Sector"], "")} {r["Sector"]}'
-                + (f' <span class="sr-chip-badge" style="color:{sty["color"]};border-color:{sty["color"]}">NEW</span>'
-                   if r["PrevQuadrant"] != r["Quadrant"] else "")
-                + f'</span><span style="color:#8b949e">{r["RsRatio"]:.1f} / {r["RsMomentum"]:.1f}</span></div>'
-                for _, r in g.iterrows()
-            ) or '<div style="color:#8b949e;font-size:0.75rem;">—</div>'
-            col.markdown(f'<div class="sr-panel"><div class="sr-flow-col-title" style="color:{sty["color"]}">'
-                         f'{sty["label"]} ({len(g)})</div>{rows}</div>', unsafe_allow_html=True)
+        payload = build_rrg_payload(rrg_df, sector_day_change(df_aug), "W" if tf_label == "Weekly" else "D")
+        _embed_html(rrg_embed_html(payload), 720)
 
     frag = getattr(st, "fragment", None)   # st.fragment: streamlit >= 1.37; plain call otherwise
     (frag(_body) if frag else _body)()

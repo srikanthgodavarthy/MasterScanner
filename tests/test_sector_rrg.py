@@ -80,11 +80,13 @@ def test_normalize_date_index():
     assert s.iloc[-1] == 3.0                                         # duplicate day keeps last
 
 
-def test_figure_builds():
-    pytest.importorskip("plotly")
-    from pages.sectors import _build_rrg_figure
+def test_embed_payload_from_real_rrg_output():
+    from utils.rrg_embed import build_rrg_payload, rrg_embed_html
     df, hist, nifty = _fixture()
     out = sr.compute_sector_rrg(df, history=hist, nifty=nifty)
-    assert len(_build_rrg_figure(out).data) >= 3
-    assert len(_build_rrg_figure(out, ["IT"]).data) == 3
-    assert len(_build_rrg_figure(pd.DataFrame(columns=COLS)).data) == 0
+    p = build_rrg_payload(out, {"IT": 0.65}, "W")
+    assert [s["name"] for s in p["sectors"]] == list(out["Sector"])           # order preserved
+    it = next(s for s in p["sectors"] if s["name"] == "IT")
+    assert it["chg"] == 0.65 and len(it["xs"]) == len(it["ys"]) == len(it["dates"]) >= 2
+    assert build_rrg_payload(pd.DataFrame(columns=COLS))["sectors"] == []
+    assert "No sectors" in rrg_embed_html(build_rrg_payload(pd.DataFrame(columns=COLS)))
