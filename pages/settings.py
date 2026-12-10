@@ -817,6 +817,7 @@ def _tab_advanced() -> None:
         _CV4_SWITCHES = [
             ("cv4_legacy_ls_rs_momentum",        "Leadership also scores rs_momentum (+3)"),
             ("cv4_legacy_ls_regime",             "Leadership also scores Nifty regime (+7)"),
+            ("cv4_legacy_ls_sector_direction",   "Leadership Market/Sector ignores the 3-point daily direction (weekly sector strength only)"),
             ("cv4_legacy_ls_market_sector",      "Leadership Market/Sector uses stock-vs-sector RS (old) instead of weekly sector strength"),
             ("cv4_legacy_ls_trend_overlap",      "Leadership double-counts EMA20>EMA50"),
             ("cv4_legacy_cv_volume",             "Conviction also scores today's volume (+10)"),
@@ -1402,6 +1403,7 @@ def render() -> dict:
         "v4_elite_composite_min": ss.get("v4_elite_composite_min", DEFAULTS["v4_elite_composite_min"]),
         "cv4_legacy_ls_rs_momentum": ss.get("cv4_legacy_ls_rs_momentum", DEFAULTS["cv4_legacy_ls_rs_momentum"]),
         "cv4_legacy_ls_regime": ss.get("cv4_legacy_ls_regime", DEFAULTS["cv4_legacy_ls_regime"]),
+        "cv4_legacy_ls_sector_direction": ss.get("cv4_legacy_ls_sector_direction", DEFAULTS["cv4_legacy_ls_sector_direction"]),
         "cv4_legacy_ls_market_sector": ss.get("cv4_legacy_ls_market_sector", DEFAULTS["cv4_legacy_ls_market_sector"]),
         "cv4_legacy_ls_trend_overlap": ss.get("cv4_legacy_ls_trend_overlap", DEFAULTS["cv4_legacy_ls_trend_overlap"]),
         "cv4_legacy_cv_volume": ss.get("cv4_legacy_cv_volume", DEFAULTS["cv4_legacy_cv_volume"]),

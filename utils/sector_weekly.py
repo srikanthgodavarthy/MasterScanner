@@ -66,3 +66,73 @@ def strength_from_rrg(rr: float, rm: float) -> float:
     level = max(-1.0, min(1.0, (rr - 100.0) / 2.0))
     mom = max(-1.0, min(1.0, (rm - 100.0) / 2.0))
     return 50.0 + 50.0 * (W_LEVEL * level + W_MOM * mom)
+
+
+# ─── 3-point daily DIRECTION (added 2026-12-10) ─────────────────────────────────────────────────────────────
+# The weekly strength above only moves when a week completes, so it is identical Monday to Thursday (Friday's own
+# close updates it) -- a sector that spikes or collapses on Tuesday keeps last Friday's score for the rest of
+# the week. The DIRECTION below reads the last three completed DAILY RRG trail points of the same sector (same
+# maths as the Sectors page's daily RRG: smooth span 5, RS-Ratio z-window 20, RS-Momentum = 5-day ROC z-window
+# 10) and asks one question: has the sector been moving up or down across those three points? Leadership then
+# shifts the weekly strength by +/- DIR_PTS before applying its ladder, so the score reacts within days without
+# replacing the weekly anchor.
+#
+# The trail score is the UNCLIPPED blend 0.65*(RS-Ratio-100) + 0.35*(RS-Momentum-100), in z-score units (0 =
+# neutral). It is deliberately not the 0-100 strength: that is clipped at +/-2 sigma, so a real spike pins it at
+# 0 / 100 and the second step reads as "no change". Lagged one bar: bar i sees trail points i-3, i-2, i-1 only
+# (never its own, still-forming bar), so a live scan and a backtest read identical values.
+#
+# Thresholds were calibrated on SYNTHETIC sector-vs-Nifty noise (0.5%/day tracking error, 20 seeds x 2000 bars):
+# a pure-noise sector reads "rising" on ~6.5% of days and "falling" on ~6.5%; a 3-day spike of +1.0% / +0.6% /
+# +0.4% per day (vs Nifty) is flagged within days 3-4 about 76% / 54% / 39% of the time. The net threshold does
+# nearly all the work (the per-step minimum barely matters). Raising DIR_MIN_NET to 1.25 cuts false reads to ~4%
+# but also detection to 66% / 44% / 31%. They are knobs, not facts -- re-fit them on the real backfill.
+DAILY_SMOOTH_SPAN = 5
+DAILY_RS_WINDOW = 20
+DAILY_MOM_WINDOW = 10
+DAILY_ROC_STEP = 5
+DIR_MIN_STEP = 0.30    # each of the two steps must move the trail score by at least this much, same sign
+DIR_MIN_NET = 1.00     # ...and the net move over the three points must be at least this much (z-units)
+DIR_PTS = 10.0         # strength points the direction adds / removes before the Leadership ladder (~one rung)
+
+
+def daily_sector_trail(sector_aligned: Optional[pd.Series], bench_aligned: Optional[pd.Series]) -> Optional[pd.DataFrame]:
+    """Per-bar daily RRG trail: columns rr, rm (z-score centred on 100) and score = 0.65*(rr-100) + 0.35*(rm-100)
+    (unclipped, 0 = neutral). Causal -- the row at bar d uses bars <= d only. NaN until enough history.
+    None if inputs are missing / too short."""
+    if sector_aligned is None or bench_aligned is None or len(sector_aligned) == 0:
+        return None
+    idx = sector_aligned.index
+    if not isinstance(idx, pd.DatetimeIndex):
+        return None
+    sec = pd.Series(np.asarray(sector_aligned, dtype=float), index=idx)
+    ben = pd.Series(np.asarray(bench_aligned.reindex(idx) if hasattr(bench_aligned, "reindex") else bench_aligned,
+                               dtype=float), index=idx)
+    ok = sec.notna() & ben.notna() & (sec > 0) & (ben > 0)
+    if int(ok.sum()) < DAILY_RS_WINDOW + DAILY_ROC_STEP + DAILY_MOM_WINDOW + 5:
+        return None
+    rs = (100.0 * (sec[ok] / ben[ok])).ewm(span=DAILY_SMOOTH_SPAN, adjust=False).mean()
+    rr = _zscore_centered(rs, DAILY_RS_WINDOW)
+    rm = _zscore_centered(rs.pct_change(DAILY_ROC_STEP), DAILY_MOM_WINDOW)
+    out = pd.DataFrame({"rr": rr, "rm": rm}).replace([np.inf, -np.inf], np.nan)
+    out["score"] = W_LEVEL * (out["rr"] - 100.0) + W_MOM * (out["rm"] - 100.0)
+    return out.reindex(idx)
+
+
+def sector_direction_daily(sector_aligned: Optional[pd.Series], bench_aligned: Optional[pd.Series]) -> Optional[pd.DataFrame]:
+    """Per-bar 3-point direction of the sector's daily RRG trail, one bar lagged.
+    Columns: dir (+1 rising, -1 falling, 0 flat / mixed / unknown), net (trail-score change across the three
+    points), ok (True where all three points exist). Returns None when the trail can't be computed."""
+    t = daily_sector_trail(sector_aligned, bench_aligned)
+    if t is None:
+        return None
+    s = t["score"]
+    p_new, p_mid, p_old = s.shift(1), s.shift(2), s.shift(3)          # points i-1, i-2, i-3
+    step_a, step_b, net = p_mid - p_old, p_new - p_mid, p_new - p_old
+    up = (step_a >= DIR_MIN_STEP) & (step_b >= DIR_MIN_STEP) & (net >= DIR_MIN_NET)
+    dn = (step_a <= -DIR_MIN_STEP) & (step_b <= -DIR_MIN_STEP) & (net <= -DIR_MIN_NET)
+    d = pd.Series(0, index=s.index, dtype=np.int8)
+    d[up] = 1
+    d[dn] = -1
+    ok = p_new.notna() & p_mid.notna() & p_old.notna()
+    return pd.DataFrame({"dir": d.where(ok, 0).astype(np.int8), "net": net.where(ok, 0.0).fillna(0.0), "ok": ok})

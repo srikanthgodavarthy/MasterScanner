@@ -1535,6 +1535,7 @@ def _conflict_sweep_break_modifier(smc_state, settings: Optional[dict] = None) -
 CV4_LEGACY_DEFAULTS = {
     "cv4_legacy_ls_rs_momentum":        False,  # True: rs_momentum also scored in Leadership RS (+3)
     "cv4_legacy_ls_regime":             False,  # True: nifty regime also scored in Leadership Market/Sector (+7)
+    "cv4_legacy_ls_sector_direction":   False,  # True: ignore the 3-point daily direction (weekly sector strength only)
     "cv4_legacy_ls_market_sector":      False,  # True: Market/Sector scored from stock-vs-sector RS (duplicate of rs_sector) instead of WEEKLY SECTOR STRENGTH
     "cv4_legacy_ls_trend_overlap":      False,  # True: trend_up(6)+ema_alignment(6) double-count EMA20>EMA50
     "cv4_legacy_cv_volume":             False,  # True: today's volume also scored in Conviction (+10)
@@ -1556,6 +1557,9 @@ SECTOR_MISSING_MKT_PTS_DEFAULT = 2
 # >=40 -> 2, else 0. Chosen to reproduce the old rs_vs_sector ladder's pay-out shape (8 for the top ~29%,
 # 5 for ~20%, 2 for ~11%, 0 for the bottom ~40%) when strength is roughly uniform around 50.
 WEEKLY_SECTOR_STRENGTH_LADDER = ((65.0, 8), (50.0, 5), (40.0, 2))
+# Strength points added / removed by the 3-point daily direction (see utils/sector_weekly.DIR_PTS). Kept equal to
+# it; one rung of the ladder above is 10-15 points, so a clear spike moves a sector up about one rung.
+SECTOR_DIR_PTS = 10.0
 _SECTOR_MISSING_LEGACY_RS_PTS, _SECTOR_MISSING_LEGACY_MKT_PTS = 5, 4
 
 
@@ -1850,6 +1854,13 @@ def _leadership_v4(r: "BarResult", smc_state=None, swing_label: Optional[str] = 
     # cv4_legacy_ls_market_sector=True restores the old behaviour outright.
     if not _legacy(settings, "cv4_legacy_ls_market_sector") and getattr(r, "sector_weekly_available", False):
         ws = r.sector_weekly_strength
+        # [2026-12-10] The weekly value is identical Monday-Friday, so a sector that spikes (or collapses)
+        # mid-week keeps last Friday's score. Shift it by the 3-point daily direction of the sector's strength:
+        # rising over the last three completed days -> +SECTOR_DIR_PTS, falling -> -SECTOR_DIR_PTS, flat/mixed 0.
+        # Same ladder and same 8-pt budget afterwards, so k_ls and the tier floors are unchanged. The shift only
+        # ever moves the score across ladder rungs; the weekly anchor still decides where it starts.
+        if not _legacy(settings, "cv4_legacy_ls_sector_direction") and getattr(r, "sector_dir_available", False):
+            ws = max(0.0, min(100.0, ws + SECTOR_DIR_PTS * r.sector_dir))
         if   ws >= WEEKLY_SECTOR_STRENGTH_LADDER[0][0]:  mkt += WEEKLY_SECTOR_STRENGTH_LADDER[0][1]
         elif ws >= WEEKLY_SECTOR_STRENGTH_LADDER[1][0]:  mkt += WEEKLY_SECTOR_STRENGTH_LADDER[1][1]
         elif ws >= WEEKLY_SECTOR_STRENGTH_LADDER[2][0]:  mkt += WEEKLY_SECTOR_STRENGTH_LADDER[2][1]

@@ -384,6 +384,11 @@ class BarResult:
     sector_weekly_rr:    float = 100.0   # weekly RS-Ratio  (100 = neutral)
     sector_weekly_rm:    float = 100.0   # weekly RS-Momentum (100 = neutral)
     sector_weekly_strength: float = 50.0 # 0-100 (50 = neutral)
+    # [2026-12-10] 3-point daily DIRECTION of the sector's strength (last three COMPLETED daily RRG points).
+    # +1 rising / -1 falling / 0 flat or mixed. Lets Leadership react within the week; see utils/sector_weekly.py.
+    sector_dir_available: bool = False
+    sector_dir:          int   = 0
+    sector_dir_net:      float = 0.0     # strength change across the three points
     rs_consistency:     float = 0.0      # 0-1: how directionally aligned rs1/rs3/rs6 are (vs Nifty)
     rs_momentum:        float = 0.0      # rs_composite(now) - rs_composite(~10 bars ago); improving RS
     trend_freshness:    int   = 0        # 0-100: 100=brand-new cross, decays with age
@@ -542,6 +547,9 @@ class IndicatorArrays:
     _sector_arr: np.ndarray = None   # None when no sector benchmark available (see sector_aligned)
     _sector_w_rr: np.ndarray = None  # weekly sector RS-Ratio per bar (NaN until enough weeks); None = unavailable
     _sector_w_rm: np.ndarray = None  # weekly sector RS-Momentum per bar
+    _sector_dir: np.ndarray = None       # 3-point daily direction per bar (int8: +1 / 0 / -1); None = unavailable
+    _sector_dir_net: np.ndarray = None   # strength change over those three points
+    _sector_dir_ok: np.ndarray = None    # bool: all three points existed
     # Per-bar Nifty regime code, aligned to this symbol's own bar index:
     # 1=bull, -1=bear, 0=neutral. None for the live scanner (single "as of
     # now" read stays in params.nifty_regime_val, its original behaviour,
@@ -767,6 +775,7 @@ def build_indicators(
     _sector_arr = sector_aligned.values.astype(np.float32) if sector_aligned is not None else None
     # [2026-12-08] Weekly sector strength (causal, last completed week) -- same RRG maths as the Sectors page.
     _sector_w_rr = _sector_w_rm = None
+    _sector_dir = _sector_dir_net = _sector_dir_ok = None
     if sector_aligned is not None:
         try:
             from utils.sector_weekly import weekly_sector_rrg_daily
@@ -776,6 +785,16 @@ def build_indicators(
                 _sector_w_rm = _wk["rm"].values.astype(np.float64)
         except Exception:
             _sector_w_rr = _sector_w_rm = None
+        # [2026-12-10] 3-point daily direction (reacts inside the week; one bar lagged -> backtest == live)
+        try:
+            from utils.sector_weekly import sector_direction_daily
+            _sd = sector_direction_daily(sector_aligned, nifty_aligned)
+            if _sd is not None:
+                _sector_dir = _sd["dir"].values.astype(np.int8)
+                _sector_dir_net = _sd["net"].values.astype(np.float64)
+                _sector_dir_ok = _sd["ok"].values.astype(bool)
+        except Exception:
+            _sector_dir = _sector_dir_net = _sector_dir_ok = None
 
     # PERF-6: the remaining series compute_bar() reads by index every bar.
     # squeeze_series is bool; keep it bool (not float) to skip a cast.
@@ -807,6 +826,7 @@ def build_indicators(
         _atr_arr=_atr_arr, _vol_arr=_vol_arr, _vavg_arr=_vavg_arr,
         _adx_arr=_adx_arr, _nifty_arr=_nifty_arr, _sector_arr=_sector_arr,
         _sector_w_rr=_sector_w_rr, _sector_w_rm=_sector_w_rm,
+        _sector_dir=_sector_dir, _sector_dir_net=_sector_dir_net, _sector_dir_ok=_sector_dir_ok,
         _nifty_regime_arr=_nifty_regime_arr,
         _o_arr=_o_arr, _rsi_arr=_rsi_arr, _atr_sma20_arr=_atr_sma20_arr,
         _atr_sma_comp_arr=_atr_sma_comp_arr, _cloud_top_arr=_cloud_top_arr,
@@ -1383,6 +1403,13 @@ def compute_bar(
             sector_weekly_available = True
             sector_weekly_rr, sector_weekly_rm = _rr, _rm
             sector_weekly_strength = strength_from_rrg(_rr, _rm)
+
+    # ── 3-point daily direction of the sector's strength (Leadership Market/Sector shift) ──
+    sector_dir_available = False
+    sector_dir, sector_dir_net = 0, 0.0
+    if ia._sector_dir is not None and i < len(ia._sector_dir) and bool(ia._sector_dir_ok[i]):
+        sector_dir_available = True
+        sector_dir, sector_dir_net = int(ia._sector_dir[i]), float(ia._sector_dir_net[i])
 
     # ── RS Consistency — Leadership redesign ───────────────────────
     # How directionally aligned rs1/rs3/rs6 (vs Nifty) are with each other.
@@ -2631,6 +2658,9 @@ def compute_bar(
         sector_weekly_rr     = round(sector_weekly_rr, 3),
         sector_weekly_rm     = round(sector_weekly_rm, 3),
         sector_weekly_strength = round(sector_weekly_strength, 1),
+        sector_dir_available = sector_dir_available,
+        sector_dir           = sector_dir,
+        sector_dir_net       = round(sector_dir_net, 2),
         rs_consistency       = round(rs_consistency, 4),
         rs_momentum          = round(rs_momentum, 4),
         fresh_base_breakout = fresh_base_breakout,

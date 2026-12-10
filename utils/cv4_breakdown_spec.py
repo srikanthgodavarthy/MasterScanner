@@ -136,6 +136,8 @@ def build_factors(settings: Optional[dict] = None) -> list[tuple]:
     add(col, "Weekly Sector Strength", PURPLE,
         "The sector's own weekly strength (weekly RRG vs Nifty, last completed week; same maths as the Sectors page)\n"
         f"{wk}; weekly data missing → falls back to stock-vs-sector RS ({bands}), then +{p(col, rs_sector_available=False) - p(col, **base)}\n"
+        "3-point daily direction: sector strength rising over the last three completed days → +10 strength points before these bands, "
+        "falling → −10 (flat/mixed → 0), so a mid-week spike or collapse shows up the next day\n"
         + (f"Market regime aligned with trend → +{reg}\n" if reg else "Market regime is no longer scored here (Conviction owns it)")
         + ("\n" + ls_note.strip() if ls_note else ""))
 
