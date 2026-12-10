@@ -849,7 +849,7 @@ def _get_pivots(ia: IndicatorArrays, i: int, pvt_lb: int, window_mult: int = 3):
     P1/P4/P5 optimised pivot + pattern detection.
       P1: reads precomputed pivot series (no per-bar slice)
       P4: PivotCache only rebuilds when a new pivot forms at bar i
-      P5: Numba JIT harmonic and ABCD ratio checks
+      P5: harmonic and ABCD ratio checks
     """
     from utils.pivot_engine import detect_harmonic_nb, detect_abcd_nb
 
@@ -862,14 +862,14 @@ def _get_pivots(ia: IndicatorArrays, i: int, pvt_lb: int, window_mult: int = 3):
     if pv_prices_arr is None or len(pv_prices_arr) < 4:
         return [], [], False, False, False, False
 
-    # P5: Numba harmonic
+    # P5: harmonic
     harm_bull = harm_bear = False
     if len(pv_prices_arr) >= 5:
         h_bull, h_bear = detect_harmonic_nb(pv_prices_arr[:5], pv_is_high_arr[:5])
         harm_bull = bool(h_bull)
         harm_bear = bool(h_bear)
 
-    # P5: Numba ABCD
+    # P5: ABCD
     cur_c  = ia._c_arr[i]   if ia._c_arr  is not None else float(ia.c.iloc[i])
     cur_o  = ia._o_arr[i]   if ia._o_arr  is not None else float(ia.o.iloc[i])
     prev_h = ia._h_arr[i-1] if (ia._h_arr is not None and i >= 1) else cur_c

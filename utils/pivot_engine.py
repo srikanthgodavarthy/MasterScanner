@@ -4,20 +4,19 @@ utils/pivot_engine.py
 v5 pivot optimisations:
   P1 — Precomputed pivot series (pivot_high/pivot_low as full Series in IndicatorArrays)
   P4 — Cached recent pivot structures (only rebuild when a new pivot forms)
-  P5 — Numba-JIT harmonic / ABCD ratio checks (3x speedup vs pure Python)
+  P5 — Harmonic / ABCD ratio checks in plain Python (numba removed: its LLVM runtime cost
+       far more resident memory than these few scalar comparisons justify)
 """
 
 import numpy as np
 import pandas as pd
-from numba import njit
 
 # ══════════════════════════════════════════════════════════════════
-#  P5 — NUMBA JIT HARMONIC / ABCD ROUTINES
+#  P5 — HARMONIC / ABCD ROUTINES
 # ══════════════════════════════════════════════════════════════════
 
 _TOL = 0.03   # harmonic ratio tolerance (global constant, readable by Python)
 
-@njit(nogil=True)
 def _check_harmonic_nb(xP, aP, bP, cP, dP,
                        abR, bcLo, bcHi, cdR, xdR, tol):
     leg_xa = abs(aP - xP)
@@ -41,16 +40,24 @@ def _check_harmonic_nb(xP, aP, bP, cP, dP,
     )
 
 
-@njit(nogil=True)
+_PATTERNS = (
+    (0.500, 0.382, 0.886, 3.618, 1.618),   # Crab
+    (0.786, 0.382, 0.886, 1.618, 1.272),   # Butterfly
+    (0.500, 0.382, 0.886, 1.618, 0.886),   # Bat
+    (0.618, 0.382, 0.886, 1.272, 0.786),   # Gartley
+)
+
+
 def detect_harmonic_nb(prices, is_high):
     """
-    Numba JIT harmonic detector.
+    Harmonic detector (name kept for existing callers).
     prices / is_high: length-5 numpy float64 / bool arrays, newest-first.
     Returns (bull: bool, bear: bool).
     """
     if len(prices) < 5:
         return False, False
 
+    prices, is_high = prices.tolist(), is_high.tolist()   # plain floats/bools: much faster than numpy scalars
     dP = prices[0]; cP = prices[1]; bP = prices[2]
     aP = prices[3]; xP = prices[4]
     dH = is_high[0]; cH = is_high[1]; bH = is_high[2]
@@ -66,18 +73,9 @@ def detect_harmonic_nb(prices, is_high):
     bull = False
     bear = False
 
-    patterns = np.array([
-        [0.500, 0.382, 0.886, 3.618, 1.618],   # Crab
-        [0.786, 0.382, 0.886, 1.618, 1.272],   # Butterfly
-        [0.500, 0.382, 0.886, 1.618, 0.886],   # Bat
-        [0.618, 0.382, 0.886, 1.272, 0.786],   # Gartley
-    ])
-
     if is_bull_struct or is_bear_struct:
-        for k in range(4):
-            if _check_harmonic_nb(xP, aP, bP, cP, dP,
-                                   patterns[k, 0], patterns[k, 1], patterns[k, 2],
-                                   patterns[k, 3], patterns[k, 4], tol):
+        for abR, bcLo, bcHi, cdR, xdR in _PATTERNS:
+            if _check_harmonic_nb(xP, aP, bP, cP, dP, abR, bcLo, bcHi, cdR, xdR, tol):
                 if is_bull_struct:
                     bull = True
                 else:
@@ -87,15 +85,16 @@ def detect_harmonic_nb(prices, is_high):
     return bull, bear
 
 
-@njit(nogil=True)
 def detect_abcd_nb(prices, is_high, close_val, open_val, prev_high):
     """
-    Numba JIT ABCD detector.
+    ABCD detector.
     prices / is_high: length-4 numpy arrays, newest-first.
     """
     if len(prices) < 4:
         return False, False
 
+    prices, is_high = prices.tolist(), is_high.tolist()
+    close_val, open_val, prev_high = float(close_val), float(open_val), float(prev_high)
     dP = prices[0]; cP = prices[1]; bP = prices[2]; aP = prices[3]
     dH = is_high[0]; cH = is_high[1]; bH = is_high[2]; aH = is_high[3]
 
@@ -122,16 +121,6 @@ def detect_abcd_nb(prices, is_high, close_val, open_val, prev_high):
     abcd_bear = aH and (not bH) and cH and (not dH) and valid_struct and bearish_candle and valid_bc and valid_cd
 
     return abcd_bull, abcd_bear
-
-
-# ── Warm up JIT (called once at import time) ──────────────────────
-def _warmup():
-    _p  = np.array([98.0, 97.0, 95.0, 96.0, 100.0])
-    _ih = np.array([False, True, False, True, False])
-    detect_harmonic_nb(_p, _ih)
-    detect_abcd_nb(_p[:4], _ih[:4], 97.5, 97.0, 96.0)
-
-_warmup()
 
 
 # ══════════════════════════════════════════════════════════════════

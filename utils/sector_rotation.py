@@ -208,9 +208,9 @@ def compute_stockedge_breadth(df_aug: pd.DataFrame, symbol_col: str = "Stock",
     from utils.history_store import get_live_history_cached
     from utils.scanner_engine import fetch_nifty
 
-    work = df_aug.copy()
+    rsi_col = "RSI" if "RSI" in df_aug.columns else ("_rsi" if "_rsi" in df_aug.columns else None)
+    work = df_aug[[c for c in (symbol_col, rsi_col) if c]].copy()
     work["_sector"] = work[symbol_col].astype(str).map(get_sector)
-    rsi_col = "RSI" if "RSI" in work.columns else ("_rsi" if "_rsi" in work.columns else None)
 
     symbols = work[symbol_col].astype(str).unique().tolist()
     try:
@@ -547,10 +547,10 @@ def _rrg_quadrant(rs_ratio: float, rs_momentum: float) -> str:
 
 
 def _build_equal_weight_sector_index(history: dict, symbols: list[str],
-                                      index_dates: pd.DatetimeIndex) -> "pd.Series | None":
+                                      index_dates: pd.DatetimeIndex) -> "tuple[pd.Series | None, int]":
     """Equal-weighted composite: mean daily return across symbols (series with
     < 10 bars skipped), compounded to a 100-based index on `index_dates`. A date
-    with no constituent return counts as a flat day."""
+    with no constituent return counts as a flat day. Returns (index, constituents used)."""
     rets = []
     for sym in symbols:
         closes = _stock_close_series(history, sym)
@@ -561,9 +561,9 @@ def _build_equal_weight_sector_index(history: dict, symbols: list[str],
             continue
         rets.append(closes.pct_change().reindex(index_dates))
     if not rets:
-        return None
+        return None, 0
     mean_ret = pd.concat(rets, axis=1).mean(axis=1, skipna=True).fillna(0.0)
-    return (1.0 + mean_ret).cumprod() * 100.0
+    return (1.0 + mean_ret).cumprod() * 100.0, len(rets)
 
 
 def _zscore_centered(s: pd.Series, window: int) -> pd.Series:
@@ -592,7 +592,7 @@ def compute_sector_rrg(df_aug: pd.DataFrame, symbol_col: str = "Stock", timefram
 
     if df_aug is None or df_aug.empty or symbol_col not in df_aug.columns:
         return empty
-    work = df_aug.copy()
+    work = df_aug[[symbol_col]].copy()   # only the symbol column is needed -- don't copy the whole scan frame
     work["_sector"] = work[symbol_col].astype(str).map(get_sector)
     symbols = work[symbol_col].astype(str).unique().tolist()
 
@@ -623,12 +623,9 @@ def compute_sector_rrg(df_aug: pd.DataFrame, symbol_col: str = "Stock", timefram
     rows = []
     for sector, grp in work.groupby("_sector"):
         syms = grp[symbol_col].astype(str).tolist()
-        idx = _build_equal_weight_sector_index(history, syms, bench.index)
+        idx, n_used = _build_equal_weight_sector_index(history, syms, bench.index)
         if idx is None:
             continue
-        n_used = sum(1 for sym in syms
-                     if (c := _stock_close_series(history, sym)) is not None
-                     and len(_normalize_date_index(c)) >= 10)
         sec_tf = idx.resample("W-FRI").last().dropna() if tf == "W" else idx
         common = sec_tf.index.intersection(bench_tf.index)
         if len(common) < 2:

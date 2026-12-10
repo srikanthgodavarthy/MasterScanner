@@ -110,12 +110,43 @@ def _embed_html(html: str, height: int) -> None:
         components.html(html, height=height, scrolling=False)
 
 
-def _render_rrg_section(df_aug: pd.DataFrame, default_rrg: pd.DataFrame | None = None) -> None:
+# Process-wide (not per-session) memo of the two history-walking computations. Both used to rerun for every
+# session, widget change and Streamlit rerun; the inputs only change when a new scan lands. `_df` is excluded
+# from the cache key (leading underscore) -- run_at + row count identify the scan. Empty results raise so a
+# not-yet-warm history cache is never remembered.
+class _NotReady(Exception):
+    pass
+
+
+@st.cache_data(ttl=900, max_entries=4, show_spinner=False)
+def _rrg_cached(run_at: str, n_rows: int, timeframe: str, trail_len: int, _df: pd.DataFrame) -> pd.DataFrame:
+    from utils.sector_rotation import compute_sector_rrg
+    out = compute_sector_rrg(_df, timeframe=timeframe, trail_len=trail_len)
+    if out.empty:
+        raise _NotReady
+    return out
+
+
+def _rrg(run_at: str, df: pd.DataFrame, timeframe: str, trail_len: int) -> pd.DataFrame:
+    try:
+        return _rrg_cached(run_at, len(df), timeframe, trail_len, df)
+    except _NotReady:
+        return pd.DataFrame()
+    except Exception:
+        logger.exception("RRG compute failed (non-fatal — Phase falls back to score proxy)")
+        return pd.DataFrame()
+
+
+@st.cache_data(ttl=300, max_entries=2, show_spinner=False)
+def _stockedge_breadth_cached(run_at: str, n_rows: int, _df: pd.DataFrame) -> pd.DataFrame:
+    from utils.sector_rotation import compute_stockedge_breadth
+    return compute_stockedge_breadth(_df)
+
+
+def _render_rrg_section(df_aug: pd.DataFrame, run_at: str) -> None:
     """Relative Rotation Graph panel. Timeframe / trail length recompute the RRG on the server; everything else
     (sector checkboxes, Fit / Center / Max, zoom, Play, labels, colour mode) runs in the browser inside one
     embedded Plotly.js component, so it never triggers a Streamlit rerun. See utils/rrg_embed.py."""
-    from utils.sector_rotation import compute_sector_rrg
-
     st.markdown('<div class="sr-panel-title" style="font-size:0.9rem;margin-top:16px;">'
                 '🔄 WHERE MONEY IS ROTATING <span style="color:#8b949e;font-weight:400;">&mdash; Relative Rotation Graph</span></div>'
                 '<div style="font-size:0.7rem;color:#8b949e;margin-bottom:6px;">'
@@ -129,11 +160,7 @@ def _render_rrg_section(df_aug: pd.DataFrame, default_rrg: pd.DataFrame | None =
         c1, c2, _ = st.columns([1, 1.3, 3])
         tf_label = c1.radio("Timeframe", ["Weekly", "Daily"], horizontal=True, key="rrg_tf")
         trail_len = c2.slider("Trail points", 3, 10, 5, key="rrg_trail")
-        if default_rrg is not None and tf_label == "Weekly" and trail_len == 5:
-            rrg_df = default_rrg             # same weekly/5-point read the sector table's Phase uses
-        else:
-            rrg_df = compute_sector_rrg(df_aug, timeframe="W" if tf_label == "Weekly" else "D",
-                                        trail_len=trail_len)
+        rrg_df = _rrg(run_at, df_aug, "W" if tf_label == "Weekly" else "D", trail_len)
         if rrg_df.empty:
             st.caption("RRG needs per-stock price history and the Nifty benchmark — not enough data yet "
                        "(run a scan, or wait for history to accumulate).")
@@ -143,22 +170,6 @@ def _render_rrg_section(df_aug: pd.DataFrame, default_rrg: pd.DataFrame | None =
 
     frag = getattr(st, "fragment", None)   # st.fragment: streamlit >= 1.37; plain call otherwise
     (frag(_body) if frag else _body)()
-
-
-def _rrg_default(df_aug: pd.DataFrame, run_at: str) -> pd.DataFrame:
-    """Weekly / 5-point RRG, memoised per scan so the sector table's Phase column and the RRG
-    panel share one computation (and one definition of Leading/Weakening/Lagging/Improving)."""
-    key = f"_rrg_default::{run_at}::{len(df_aug)}"
-    if key not in st.session_state:
-        for k in [k for k in st.session_state if str(k).startswith("_rrg_default::")]:
-            del st.session_state[k]
-        from utils.sector_rotation import compute_sector_rrg
-        try:
-            st.session_state[key] = compute_sector_rrg(df_aug, timeframe="W", trail_len=5)
-        except Exception:
-            logger.exception("RRG default compute failed (non-fatal — Phase falls back to score proxy)")
-            st.session_state[key] = pd.DataFrame()
-    return st.session_state[key]
 
 
 def _timeline_html(timeline: dict) -> str:
@@ -213,7 +224,7 @@ def _sector_rotation_analysis_section(df_aug: pd.DataFrame, sector_stats: pd.Dat
         KPI cards -> RRG (where money is rotating) -> sector table -> stocks to trade by sector
         -> collapsed: rotation timeline, how it's calculated -> footer."""
     from utils.sector_rotation import (compute_rotation_metrics, compute_rotation_timeline,
-                                        compute_sector_breadth, compute_stockedge_breadth,
+                                        compute_sector_breadth,
                                         compute_sector_momentum_scores)
     from utils.sector_rotation_tool import GLOSSARY_HTML, render_sector_rotation_tool
 
@@ -222,14 +233,14 @@ def _sector_rotation_analysis_section(df_aug: pd.DataFrame, sector_stats: pd.Dat
     sector_breadth = compute_sector_breadth(df_aug)
     rotation_metrics = compute_rotation_metrics(sector_history, sector_stats, sector_breadth)
     timeline = compute_rotation_timeline(sector_history)
-    se_breadth = compute_stockedge_breadth(df_aug)
+    se_breadth = _stockedge_breadth_cached(run_at, len(df_aug), df_aug)
     se_momentum = compute_sector_momentum_scores(df_aug)
-    rrg = _rrg_default(df_aug, run_at)
+    rrg = _rrg(run_at, df_aug, "W", 5)   # same weekly/5-point read the RRG panel opens with
 
     st.markdown('<div class="sr-wrap">', unsafe_allow_html=True)
     render_sector_rotation_tool(df_aug, sector_stats, sector_history, rotation_metrics,
                                 se_breadth, se_momentum, icons=_SR_SECTOR_ICON, rrg=rrg,
-                                rrg_slot=lambda: _render_rrg_section(df_aug, rrg))
+                                rrg_slot=lambda: _render_rrg_section(df_aug, run_at))
 
     with st.expander("📅 Rotation timeline — sector rank by scan date", expanded=False):
         st.markdown(_timeline_html(timeline), unsafe_allow_html=True)
