@@ -2473,7 +2473,7 @@ def score_stock(
     # conviction_score_v1.py, importable directly for back-comparison).
     cv1 = None
     try:
-        from utils.conviction_score_v1 import compute_conviction_v4
+        from utils.conviction_score_v1 import compute_conviction_v4, cv4_sector_inputs
         from utils.conviction_score_v1 import entry_quality_norm_scale as _eq_norm_scale
         cv1 = compute_conviction_v4(
             r, thesis_direction="BULLISH",
@@ -2523,6 +2523,8 @@ def score_stock(
             "_cv4_ls_trend":         cv1.ls_trend_strength,
             "_cv4_ls_persist":       cv1.ls_trend_persistence,
             "_cv4_ls_mktsector":     cv1.ls_market_sector_leadership,
+            # Inputs behind that number (None = weekly sector strength unavailable / not used)
+            **cv4_sector_inputs(r, settings),
             "_cv4_ls_participation": cv1.ls_participation_volume,
             "_cv4_ls_structural":    cv1.ls_structural_price_quality,
             # Conviction sub-scores
@@ -3486,11 +3488,19 @@ def run_scanner(
     if effective_settings.get("enable_sector_rs", False):
         try:
             from utils.sector_map import build_sector_benchmark_frames, sector_benchmark_for_symbol
-            _close_by_symbol = {
-                s: d["close"] for s, d in all_data.items()
-                if d is not None and not d.empty and "close" in d.columns
-            }
-            _sector_frames = build_sector_benchmark_frames(_close_by_symbol)
+            # [2026-12-10] Peers come from the whole universe, not from this call's symbols (~25 per
+            # live-scanner batch) -- see utils/sector_universe.py. Falls back to this batch's own data.
+            try:
+                from utils.sector_universe import universe_sector_frames
+                _sector_frames = universe_sector_frames(NIFTY500_SYMBOLS, source=fetch_source)
+            except Exception:
+                logging.getLogger(__name__).exception("universe sector baskets failed -- using this batch's symbols only")
+                _sector_frames = {}
+            if not _sector_frames:
+                _sector_frames = build_sector_benchmark_frames({
+                    s: d["close"] for s, d in all_data.items()
+                    if d is not None and not d.empty and "close" in d.columns
+                })
         except Exception:
             _sector_frames = {}
             sector_benchmark_for_symbol = None  # noqa: F811 — degrade to no sector RS if this fails

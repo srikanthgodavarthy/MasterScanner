@@ -1695,6 +1695,20 @@ class ConvictionV4:
 #  LEADERSHIP v4 (§1.2) — SMC is a modifier, never a requirement
 # ══════════════════════════════════════════════════════════════════
 
+def cv4_sector_inputs(r: "BarResult", settings: Optional[dict] = None) -> dict:
+    """Weekly sector strength, 3-point direction and the adjusted value Leadership's ladder reads.
+    All None when the weekly path is not used (legacy switch on, or no weekly data)."""
+    out = {"_cv4_ws": None, "_cv4_ws_dir": None, "_cv4_ws_adj": None}
+    if _legacy(settings, "cv4_legacy_ls_market_sector") or not getattr(r, "sector_weekly_available", False):
+        return out
+    ws = r.sector_weekly_strength
+    out["_cv4_ws"] = out["_cv4_ws_adj"] = ws
+    if not _legacy(settings, "cv4_legacy_ls_sector_direction") and getattr(r, "sector_dir_available", False):
+        out["_cv4_ws_dir"] = int(r.sector_dir)
+        out["_cv4_ws_adj"] = max(0.0, min(100.0, ws + SECTOR_DIR_PTS * r.sector_dir))
+    return out
+
+
 def _leadership_v4(r: "BarResult", smc_state=None, swing_label: Optional[str] = None,
                    settings: Optional[dict] = None) -> tuple[int, dict]:
     """
@@ -1853,14 +1867,12 @@ def _leadership_v4(r: "BarResult", smc_state=None, swing_label: Optional[str] = 
     # Weekly data unavailable -> falls back to the old rs_vs_sector ladder, then to the missing-data credit.
     # cv4_legacy_ls_market_sector=True restores the old behaviour outright.
     if not _legacy(settings, "cv4_legacy_ls_market_sector") and getattr(r, "sector_weekly_available", False):
-        ws = r.sector_weekly_strength
         # [2026-12-10] The weekly value is identical Monday-Friday, so a sector that spikes (or collapses)
         # mid-week keeps last Friday's score. Shift it by the 3-point daily direction of the sector's strength:
         # rising over the last three completed days -> +SECTOR_DIR_PTS, falling -> -SECTOR_DIR_PTS, flat/mixed 0.
         # Same ladder and same 8-pt budget afterwards, so k_ls and the tier floors are unchanged. The shift only
         # ever moves the score across ladder rungs; the weekly anchor still decides where it starts.
-        if not _legacy(settings, "cv4_legacy_ls_sector_direction") and getattr(r, "sector_dir_available", False):
-            ws = max(0.0, min(100.0, ws + SECTOR_DIR_PTS * r.sector_dir))
+        ws = cv4_sector_inputs(r, settings)["_cv4_ws_adj"]
         if   ws >= WEEKLY_SECTOR_STRENGTH_LADDER[0][0]:  mkt += WEEKLY_SECTOR_STRENGTH_LADDER[0][1]
         elif ws >= WEEKLY_SECTOR_STRENGTH_LADDER[1][0]:  mkt += WEEKLY_SECTOR_STRENGTH_LADDER[1][1]
         elif ws >= WEEKLY_SECTOR_STRENGTH_LADDER[2][0]:  mkt += WEEKLY_SECTOR_STRENGTH_LADDER[2][1]

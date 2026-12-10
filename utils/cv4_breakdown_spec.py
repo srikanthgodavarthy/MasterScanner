@@ -134,10 +134,11 @@ def build_factors(settings: Optional[dict] = None) -> list[tuple]:
     wk = ", ".join(f"{t} → +{gain(col, {'sector_weekly_available': True, 'sector_weekly_strength': v, 'rs_sector_available': True, 'rs_vs_sector': -1.0}, {'sector_weekly_available': True, 'sector_weekly_strength': 0.0, 'rs_sector_available': True, 'rs_vs_sector': -1.0})}"
                    for t, v in ((">=65", 70.0), (">=50", 55.0), (">=40", 45.0)))
     add(col, "Weekly Sector Strength", PURPLE,
-        "The sector's own weekly strength (weekly RRG vs Nifty, last completed week; same maths as the Sectors page)\n"
+        "The sector's own weekly strength (weekly RRG vs Nifty of the sector's peers, excluding the stock; last completed week, current week on Friday)\n"
+        "Under the points: weekly strength, ↑ rising / ↓ falling / flat, → value the bands use\n"
         f"{wk}; weekly data missing → falls back to stock-vs-sector RS ({bands}), then +{p(col, rs_sector_available=False) - p(col, **base)}\n"
         "3-point daily direction: sector strength rising over the last three completed days → +10 strength points before these bands, "
-        "falling → −10 (flat/mixed → 0), so a mid-week spike or collapse shows up the next day\n"
+        "falling → −10 (flat/mixed → 0); a mid-week spike or collapse can take 2–4 days to register, if at all\n"
         + (f"Market regime aligned with trend → +{reg}\n" if reg else "Market regime is no longer scored here (Conviction owns it)")
         + ("\n" + ls_note.strip() if ls_note else ""))
 

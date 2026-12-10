@@ -1612,6 +1612,23 @@ def _safe_int(val, default: int = 0) -> int:
         return default
 
 
+def _cv4_sector_note(row, muted: str) -> str:
+    """Line under the Weekly Sector Strength points: weekly strength, direction arrow, adjusted value."""
+    ws = row.get("_cv4_ws")
+    if ws is None or pd.isna(ws):
+        text = "no weekly data"
+    else:
+        d, adj = row.get("_cv4_ws_dir"), row.get("_cv4_ws_adj")
+        text = f"{ws:.0f}"
+        if d is None or pd.isna(d):
+            text += " (no dir)"
+        elif int(d):
+            text += f" {'↑' if int(d) > 0 else '↓'} → {adj:.0f}"
+        else:
+            text += " → flat"
+    return f'<div style="font-size:8px;color:{muted};margin-top:2px;white-space:nowrap">{text}</div>'
+
+
 def _perstock_breakdown_table(df: pd.DataFrame, dark: bool = False,
                               settings: dict | None = None) -> str:
     """
@@ -1829,7 +1846,8 @@ def _perstock_breakdown_table(df: pd.DataFrame, dark: bool = False,
                 f'<div style="height:100%;width:{pct}%;background:{bar_clr};'
                 f'border-radius:2px;transition:width 0.3s;"></div>'
                 f'</div>'
-                f'</td>'
+                + (_cv4_sector_note(row, _muted) if col == "_cv4_ls_mktsector" else "")
+                + f'</td>'
             )
 
         data_rows += '</tr>'
