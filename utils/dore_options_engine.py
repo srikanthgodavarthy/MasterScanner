@@ -228,6 +228,8 @@ class DoreOptionsSettings:
 
     # IV adjustment to the capture ratio (Improvement #7 — pluggable,
     # no IV model implemented; only applied when IVContext is supplied).
+    # [2026-12-11] Compared against iv_level() -- IV PERCENTILE first, rank only as a fallback.
+    # Names kept for settings/DB compatibility.
     iv_rank_high_threshold: float = 70.0
     iv_rank_low_threshold:  float = 30.0
     iv_high_capture_adjust: float = -0.08   # high IV -> closer strikes
@@ -250,7 +252,14 @@ class DoreOptionsSettings:
     # dore_engine.py's gate (>= rank/percentile 90 -> reject) so the two
     # stay conceptually aligned even though they're separate codepaths.
     enable_iv_crush_hard_gate: bool = True
-    iv_crush_hard_gate_rank: float = 90.0
+    iv_crush_hard_gate_rank: float = 90.0   # compared against iv_level(): percentile first
+    # [2026-12-11, SG request] A setup the IV-crush gate would reject becomes a debit spread instead
+    # (long = the plan's primary strike, short = the strike nearest the plan's target). The short leg
+    # offsets most of the vega and theta a naked long carries into an IV drop. Rejected as before when no
+    # sensible spread exists (target not beyond the long strike, legs unpriced, debit <= 0, or R:R below
+    # high_iv_spread_min_rr). Spread plans are shown, never auto-entered: lifecycle tracking is single-leg.
+    route_high_iv_to_spread: bool = True
+    high_iv_spread_min_rr: float = 1.0
 
     # [2026-09-10, SG request: IV skew] Same-day ATM CE-vs-PE IV spread
     # (percentage points) needed before OptionTradePlan.iv_skew_caution
@@ -2212,6 +2221,10 @@ class OptionTradePlan:
     # Reference only: intrinsic value at the Target Price AT EXPIRY against the full premium.
     # Not how the plan exits (stop / T2 / 2-session limit), so it is not the headline R:R.
     expiry_risk_reward_ratio: Optional[float] = None
+    # [2026-12-11] "SINGLE" (buy `primary`) or "DEBIT_SPREAD" (high-IV route; legs and numbers in
+    # debit_spread). A DEBIT_SPREAD plan's single-leg fields still describe its long leg.
+    structure:                str = "SINGLE"
+    debit_spread:             Optional[dict] = None
 
     # [2026-12-08] Sector strength tilt applied to confidence_score (points; 0.0 when unavailable/off).
     sector:                   Optional[str]   = None
@@ -2692,14 +2705,27 @@ def _effective_capture_ratio(
     if sig.market_regime in settings.regime_capture_adjust:
         blended += settings.regime_capture_adjust[sig.market_regime]
 
-    # IV (pluggable — no-op unless an IVContext is actually supplied).
-    if iv is not None and iv.iv_rank is not None:
-        if iv.iv_rank >= settings.iv_rank_high_threshold:
+    # IV (pluggable — no-op unless an IVContext is actually supplied). Percentile first, see iv_level().
+    _ivl = iv_level(iv)
+    if _ivl is not None:
+        if _ivl >= settings.iv_rank_high_threshold:
             blended += settings.iv_high_capture_adjust
-        elif iv.iv_rank <= settings.iv_rank_low_threshold:
+        elif _ivl <= settings.iv_rank_low_threshold:
             blended += settings.iv_low_capture_adjust
 
     return max(settings.capture_ratio_floor, min(settings.capture_ratio_ceiling, blended))
+
+
+def iv_level(iv: Optional["IVContext"]) -> Optional[float]:
+    """The IV reading every DORE volatility rule uses: IV percentile first, IV rank only as a fallback.
+    [2026-12-11] Was rank-first. One or two extreme days stretch rank's min-max range and push every
+    other day's rank down; percentile counts days, so an outlier moves it by one day's weight. This is
+    why Sensibull shows percentile instead of rank. None when neither is available."""
+    if iv is None:
+        return None
+    if iv.iv_percentile is not None:
+        return iv.iv_percentile
+    return iv.iv_rank
 
 
 def _exit_risk_reward(entry: Optional[float], stop_loss: Optional[float],
@@ -3170,6 +3196,67 @@ class DebitSpreadPlan:
 
     def to_dict(self) -> dict:
         return asdict(self)
+
+
+def build_high_iv_spread(
+    sig: "MasterScannerSignal",
+    chain: "OptionChainSnapshot",
+    dir_: str,
+    long_strike: float,
+    target_price: Optional[float],
+    settings: "DoreOptionsSettings",
+    years_to_expiry: Optional[float] = None,
+) -> Optional[dict]:
+    """[2026-12-11] Debit spread for a setup whose IV is too high to buy outright: long `long_strike`,
+    short the priced strike nearest `target_price` (the plan's own target), which must sit at least one
+    strike beyond the long leg in the trade's direction. Returns None when no sensible spread exists.
+
+    Numbers are per unit, from LTPs: max loss = net debit, max profit = width - net debit, breakeven =
+    long strike +/- net debit, and POP = chance of finishing beyond that breakeven at expiry."""
+    try:
+        if target_price is None or not long_strike:
+            return None
+        beyond = (target_price > long_strike) if dir_ == CE else (target_price < long_strike)
+        if not beyond:
+            return None
+        short_strike = _nearest_priced_strike(float(target_price), chain, dir_)
+        if (dir_ == CE and short_strike <= long_strike) or (dir_ == PE and short_strike >= long_strike):
+            step = chain.strike_interval
+            short_strike = long_strike + step if dir_ == CE else long_strike - step
+        lq = PremiumQuote.from_chain_row(chain.strike_premiums.get(long_strike)
+                                          or chain.strike_premiums.get(round(long_strike, 2)) or {}, dir_)
+        sq = PremiumQuote.from_chain_row(chain.strike_premiums.get(short_strike)
+                                          or chain.strike_premiums.get(round(short_strike, 2)) or {}, dir_)
+        if not lq.ltp or not sq.ltp:
+            return None
+        net_debit = round(lq.ltp - sq.ltp, 2)
+        width = abs(short_strike - long_strike)
+        if net_debit <= 0 or net_debit >= width:
+            return None
+        max_profit = round(width - net_debit, 2)
+        rr = round(max_profit / net_debit, 2)
+        if rr < settings.high_iv_spread_min_rr:
+            return None
+        is_call = dir_ == CE
+        breakeven = round(long_strike + net_debit if is_call else long_strike - net_debit, 2)
+        leg_iv = GreeksQuote.from_chain_row(chain.strike_premiums.get(long_strike) or {}, dir_).iv \
+            or (chain.ce_iv if is_call else chain.pe_iv)
+        atr_move = sig.atr_expected_move or sig.expected_move
+        pop = breakeven_pop(sig.current_price, long_strike, net_debit, is_call, iv_pct=leg_iv,
+                            years=years_to_expiry,
+                            fallback_move=atr_move / settings.greeks_atr_to_sigma_ratio if atr_move else None)
+        return {
+            "type": "BULL_CALL_SPREAD" if is_call else "BEAR_PUT_SPREAD",
+            "long_strike": float(long_strike), "short_strike": float(short_strike),
+            "long_premium": lq.ltp, "short_premium": sq.ltp,
+            "net_debit": net_debit, "max_loss": net_debit, "max_profit": max_profit,
+            "risk_reward_ratio": rr, "breakeven": breakeven,
+            "probability_of_profit": round(pop, 1) if pop is not None else None,
+            "target_price": float(target_price),
+        }
+    except Exception:
+        logger.warning("[DORE Options:%s] high-IV spread build failed (non-fatal)", sig.symbol, exc_info=True)
+        return None
 
 
 def build_debit_spread(
@@ -3961,21 +4048,24 @@ def compute_dore_trade_plan(
     # [IV Crush hard gate, 2026-09] See enable_iv_crush_hard_gate's
     # docstring above — this is the actually-live counterpart of
     # dore_engine.py's Stage 3.5 "Extreme IV Crush Risk" trip-wire.
-    # iv_rank is preferred (matches dore_engine.py's own preference
-    # order); iv_percentile is the fallback when history is too short
-    # for a rank but long enough for a percentile. A no-op whenever
+    # [2026-12-11] IV percentile is preferred, IV rank is the fallback
+    # (see iv_level()). Was rank-first. A no-op whenever
     # neither is available (e.g. first few sessions of IV history for
     # a symbol) — fails soft, never blocks a candidate on missing data.
+    _high_iv_route: Optional[DoreRejection] = None
     if settings.enable_iv_crush_hard_gate:
-        _iv_gate_level = iv.iv_rank if iv.iv_rank is not None else iv.iv_percentile
+        _iv_gate_level = iv_level(iv)
         if _iv_gate_level is not None and _iv_gate_level >= settings.iv_crush_hard_gate_rank:
-            return DoreRejection(
+            _iv_rejection = DoreRejection(
                 sig.symbol, "IVCrushRisk",
-                f"IV Rank/Percentile={_iv_gate_level:.0f} >= hard-gate floor "
+                f"IV Percentile={_iv_gate_level:.0f} >= hard-gate floor "
                 f"({settings.iv_crush_hard_gate_rank:.0f}) — Extreme IV Crush Risk",
                 setup_conviction=sig.setup_conviction,
                 entry_quality=sig.entry_quality,
             )
+            if not settings.route_high_iv_to_spread:
+                return _iv_rejection
+            _high_iv_route = _iv_rejection   # carry on; becomes a debit spread at the end, or this rejection
 
     strikes = select_strikes(sig, dte, dir_, confidence, settings, strike_interval=chain.strike_interval, iv=iv)
     _pre_structural_conservative_strike = strikes[CONSERVATIVE]["strike"]
@@ -4472,8 +4562,7 @@ def compute_dore_trade_plan(
             _gamma_blast = evaluate_gamma_blast(
                 direction=dir_, spot=sig.current_price, strike=primary.strike, years_left=_yl,
                 greeks=_plan_greeks, move=_mv,
-                iv_rank=(iv.iv_rank if (iv is not None and iv.iv_rank is not None)
-                         else (iv.iv_percentile if iv is not None else None)),
+                iv_rank=iv_level(iv),   # percentile first, see iv_level()
                 settings=settings,
             )
             if _gamma_blast.get("level") == "BLAST":
@@ -4562,7 +4651,7 @@ def compute_dore_trade_plan(
         conf_tier = "Low Confidence"
     technical_recommendation = f"BUY {dir_} \u2014 {conf_tier} ({sig.setup_type.replace('_', ' ').title()})"
 
-    return OptionTradePlan(
+    _plan_out = OptionTradePlan(
         symbol=sig.symbol,
         direction=dir_,
         expiry=chain.expiry,
@@ -4667,6 +4756,28 @@ def compute_dore_trade_plan(
         gamma_blast=_gamma_blast,
         strike_oi=_strike_oi,
     )
+    if _high_iv_route is None:
+        return _plan_out
+    _spread = build_high_iv_spread(
+        sig, chain, dir_, primary.strike,
+        _structural_target_price if _structural_target_price is not None else sig.target_price,
+        settings, years_to_expiry=_yrs_left,
+    )
+    if _spread is None:
+        return _high_iv_route
+    _plan_out.structure = "DEBIT_SPREAD"
+    _plan_out.debit_spread = _spread
+    _sp = _spread
+    _plan_out.technical_recommendation = (
+        f"{'BULL CALL' if dir_ == CE else 'BEAR PUT'} SPREAD {_sp['long_strike']:g}/{_sp['short_strike']:g} "
+        f"\u2014 high IV ({iv_level(iv):.0f} pct)")
+    _plan_out.reasons = list(_plan_out.reasons or []) + [
+        f"High IV ({iv_level(iv):.0f} percentile): debit spread instead of a naked buy \u2014 "
+        f"long {_sp['long_strike']:g} / short {_sp['short_strike']:g}, net debit {_sp['net_debit']:.2f}, "
+        f"max profit {_sp['max_profit']:.2f}, R:R {_sp['risk_reward_ratio']:.2f}, breakeven {_sp['breakeven']:g}"
+        + (f", POP {_sp['probability_of_profit']:.0f}%" if _sp.get('probability_of_profit') is not None else "")
+        + ". Manual entry: spreads are not auto-tracked."]
+    return _plan_out
 
 
 def rank_recommendations(results: Sequence) -> list[OptionTradePlan]:

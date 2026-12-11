@@ -234,13 +234,17 @@ def high_conviction_threshold(symbol, settings=DORE_OPTIONS_DEFAULTS) -> float:
     return float(getattr(settings, "primary_table_min_confidence", 75.0))
 
 
-def activation_eligibility(symbol, confidence, settings=DORE_OPTIONS_DEFAULTS) -> tuple:
+def activation_eligibility(symbol, confidence, settings=DORE_OPTIONS_DEFAULTS, structure=None) -> tuple:
     """[2026-12-01, SG request] (eligible, reason): may this symbol / confidence ENTER (and be minted)?
     High-conviction stocks only: an index is never eligible while activation_stocks_only is on, and a
     stock needs confidence >= high_conviction_threshold (inclusive) while
     activation_high_conviction_only is on. NaN / missing confidence is not eligible. Never raises;
     a settings error fails OPEN (eligible) so a bug here cannot silence every plan."""
     try:
+        # [2026-12-11] A high-IV debit spread is a recommendation only: tracking, entry and exits are
+        # single-leg, so a two-leg plan is never minted or entered automatically.
+        if structure == "DEBIT_SPREAD":
+            return False, "Debit spread (high IV): enter manually; two-leg plans are not auto-tracked"
         if getattr(settings, "activation_stocks_only", True) and symbol and is_index_symbol(str(symbol)):
             return False, "Index options are not activated (stocks only)"
         if getattr(settings, "activation_high_conviction_only", True):
@@ -1701,7 +1705,8 @@ def enrich_trade_plans_with_persistence(
                 # candidate is never tracked, because pre-entry plans are no longer shown and an
                 # untracked-but-ineligible sibling would otherwise block (_blocking_open_plan) an
                 # eligible strike on the same stock. Still a Live Scan recommendation.
-                if not activation_eligibility(symbol, confidence_score)[0]:
+                if not activation_eligibility(symbol, confidence_score,
+                                              structure=getattr(p, "structure", None))[0]:
                     enriched_rows.append(row)
                     continue
 
@@ -1958,7 +1963,8 @@ def enrich_trade_plans_with_persistence(
                 # confidence can fall after mint, and a plan carried over from before this rule can
                 # be an index or sit below the bar.
                 if in_zone:
-                    _eligible, _why_not = activation_eligibility(symbol, confidence_score)
+                    _eligible, _why_not = activation_eligibility(symbol, confidence_score,
+                                                                 structure=getattr(p, "structure", None))
                     if not _eligible:
                         in_zone = False
                         row["blocked_reason"] = _why_not

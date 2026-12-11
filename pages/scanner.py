@@ -5043,6 +5043,42 @@ def _dore_options_active_plans_table_html(df: pd.DataFrame) -> str:
     )
 
 
+def _dore_spread_ideas_html(rows: list) -> str:
+    """[2026-12-11] Latest scan's high-IV setups priced as debit spreads (per-unit numbers from LTPs)."""
+    if not rows:
+        return ('<div style="color:var(--muted);padding:8px;">No high-IV setups this cycle. A setup whose IV '
+                'percentile is at the crush-gate level becomes a spread here instead of being dropped.</div>')
+
+    def _n(v, d=2):
+        try:
+            return f"{float(v):,.{d}f}"
+        except (TypeError, ValueError):
+            return "—"
+
+    headers = ["Symbol", "Spread", "Expiry", "Confidence", "IV pct", "Net debit (max loss)", "Max profit",
+               "R:R", "Breakeven", "POP"]
+    out = []
+    for r in sorted(rows, key=lambda x: -(x.get("confidence_score") or 0)):
+        sp = r.get("debit_spread") or {}
+        kind = "Bull call" if r.get("direction") == "CE" else "Bear put"
+        pop = sp.get("probability_of_profit")
+        out.append("<tr class=\"ap-row\">" + "".join(f"<td>{c}</td>" for c in (
+            f'<b>{r.get("symbol", "—")}</b>',
+            f'{kind} {_n(sp.get("long_strike"), 0)} / {_n(sp.get("short_strike"), 0)}',
+            r.get("expiry") or "—",
+            _n(r.get("confidence_score"), 0),
+            _n(r.get("iv_percentile") if r.get("iv_percentile") is not None else r.get("iv_rank"), 0),
+            f'₹{_n(sp.get("net_debit"))}', f'₹{_n(sp.get("max_profit"))}', _n(sp.get("risk_reward_ratio")),
+            _n(sp.get("breakeven")), f"{_n(pop, 0)}%" if pop is not None else "—",
+        )) + "</tr>")
+    head = "".join(f"<th>{h}</th>" for h in headers)
+    return ('<div style="overflow-x:auto;"><table class="ap-table"><thead><tr>' + head + '</tr></thead><tbody>'
+            + "".join(out) + '</tbody></table></div>'
+            '<div style="color:var(--muted);font-size:12px;padding:6px 2px;">Per unit, from last traded prices; '
+            'fills will differ. Buy the first strike and sell the second, same expiry. These plans are not '
+            'tracked: set your own exit.</div>')
+
+
 def _dore_options_closed_plans_table_html(df: pd.DataFrame, empty_msg: str = "No entered plans have closed yet.") -> str:
     """[Sprint 1 — Portfolio Admission UI, 2026-08-05] "Recently Retired /
     Closed" panel under the Active Plans tab. Surfaces closed_reason for
@@ -5105,9 +5141,17 @@ def _dore_options_closed_plans_table_html(df: pd.DataFrame, empty_msg: str = "No
     if df.empty:
         return f'<div style="color:var(--muted);padding:8px;">{empty_msg}</div>'
 
-    headers = ["Symbol", "Direction", "Strike", "Expiry", "Confidence at Entry", "Blast at Entry", "T1", "Closed", "Status", "Reason"]
+    headers = ["Symbol", "Direction", "Strike", "Expiry", "Confidence at Entry", "Blast at Entry", "T1", "P&L",
+               "P&L after costs", "Closed", "Status", "Reason"]
+    from utils.option_costs import net_pnl_pct as _net_pnl_pct
+    from utils.pct_change import to_finite
     rows_html = []
     for _, r in df.iterrows():
+        # [2026-12-11] Exit = last_premium DORE saw before closing (not a broker fill). "After costs"
+        # takes off brokerage, STT, exchange/SEBI/GST, stamp duty and assumed slippage (utils/option_costs).
+        _e, _x = to_finite(r.get("entry_locked")), to_finite(r.get("last_premium"))
+        _gross = (_x - _e) / _e * 100 if _e and _x is not None and _e > 0 else None
+        _net = _net_pnl_pct(_e, _x) if _gross is not None else None
         direction = r.get("direction", "")
         dir_color = "#3fb950" if direction == "CE" else "#f85149" if direction == "PE" else "#8b949e"
         conf = r.get("confidence_at_entry")
@@ -5123,6 +5167,8 @@ def _dore_options_closed_plans_table_html(df: pd.DataFrame, empty_msg: str = "No
             # to breakeven) — surface it here so a later SL / timeout close
             # is visibly "after T1" rather than looking like a plain loss.
             f'<td style="color:#3fb950;font-weight:700;">{"✓" if (r.get("t1_hit_at") not in (None, "") and pd.notna(r.get("t1_hit_at"))) else "—"}</td>',
+            _ap_pnl_cell(_gross),
+            _ap_pnl_cell(_net),
             f'<td>{_fmt_closed_at(r.get("closed_at"))}</td>',
             f'<td>{_status_badge(closed_plan_display_status(r.get("closed_reason_code"), r.get("closed_reason"), r.get("t1_hit_at")))}</td>',
             f'<td>{_reason_badge(r.get("closed_reason", ""))}</td>',
@@ -5408,6 +5454,19 @@ def _render_dore_options_active_plans_tab() -> None:
                                 unsafe_allow_html=True)
             except Exception:
                 logger.exception("[scanner] DORE more-active-plans panel failed to render (non-fatal)")
+
+    # [2026-12-11, SG request] High-IV setups the engine turned into debit spreads. They are never
+    # minted or entered (lifecycle tracking is single-leg), so they would not appear anywhere else.
+    try:
+        from utils.scan_state import load_snapshot_payload_cached
+        _snap = load_snapshot_payload_cached("dore_technical_plans") or {}
+        _spreads = [r for r in (_snap.get("technical_plans") or [])
+                    if isinstance(r, dict) and r.get("structure") == "DEBIT_SPREAD"
+                    and not r.get("_carried_forward_technical")]
+        with st.expander(f"🪜 High-IV Spread Ideas — manual entry ({len(_spreads)})", expanded=False):
+            st.markdown(_dore_spread_ideas_html(_spreads), unsafe_allow_html=True)
+    except Exception:
+        logger.exception("[scanner] DORE high-IV spread panel failed to render (non-fatal)")
 
     # [Sprint 1 — Portfolio Admission UI, 2026-08-05] Recently Retired / Closed
     # panel, so Duplicate Suppression / Portfolio Manager retirements (and the

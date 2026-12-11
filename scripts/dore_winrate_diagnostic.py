@@ -14,6 +14,8 @@ Definitions (a plan that never entered -- entry_locked empty -- is excluded):
     win_pnl  exit premium above entry premium (exit proxy = last_premium,
              the last premium DORE saw before closing -- NOT a fill price)
     pnl_pct  (last_premium - entry_locked) / entry_locked * 100
+    net_pnl_pct  the same trade after brokerage, STT, exchange/SEBI/GST, stamp duty and an assumed
+             bid/ask slippage per side (utils/option_costs.py; --slippage, --order-value)
 
 WIN RATE ALONE IS A TRAP. Read it next to break-even win rate and expectancy:
 a plan with a -35% stop and a +52% T1 needs ~40% winners just to break even,
@@ -52,8 +54,10 @@ def wilson(k: int, n: int, z: float = 1.96) -> tuple:
     return (round(100 * (c - h), 1), round(100 * (c + h), 1))
 
 
-def prepare(df: pd.DataFrame) -> pd.DataFrame:
+def prepare(df: pd.DataFrame, costs=None) -> pd.DataFrame:
     """Entered, closed plans with the derived columns every slice uses."""
+    from utils.option_costs import COST_DEFAULTS, net_pnl_pct
+    costs = costs or COST_DEFAULTS
     d = df.copy()
     for col in ("entry_locked", "sl_locked", "target1_locked", "target2_locked", "last_premium",
                 "mfe_premium", "mae_premium", "strike", "entry_underlying",
@@ -65,6 +69,9 @@ def prepare(df: pd.DataFrame) -> pd.DataFrame:
 
     e = d["entry_locked"]
     d["pnl_pct"] = (d["last_premium"] - e) / e * 100
+    d["net_pnl_pct"] = [net_pnl_pct(a, b, settings=costs) for a, b in zip(e, d["last_premium"])]
+    d["net_pnl_pct"] = pd.to_numeric(d["net_pnl_pct"], errors="coerce")
+    d["win_net"] = d["net_pnl_pct"] > 0
     d["sl_pct"] = (d["sl_locked"] - e) / e * 100                 # negative
     d["t1_pct"] = (d["target1_locked"] - e) / e * 100
     d["t2_pct"] = (d["target2_locked"] - e) / e * 100
@@ -104,6 +111,7 @@ def slice_table(d: pd.DataFrame, by, min_n: int = 8) -> pd.DataFrame:
             "ci95": f"{lo:.0f}-{hi:.0f}",
             "t1_hit_%": round(g["win_t1"].mean() * 100, 1),
             "avg_pnl_%": round(g["pnl_pct"].mean(), 1),
+            "avg_net_%": round(g["net_pnl_pct"].mean(), 1),
             "median_pnl_%": round(g["pnl_pct"].median(), 1),
             "low_n": n < min_n,
         })
@@ -131,6 +139,10 @@ def report(d: pd.DataFrame, min_n: int = 8) -> str:
     out.append(f"  win (pnl>0)  {k_pnl / n * 100:5.1f}%   95% CI {wilson(k_pnl, n)}")
     out.append(f"  reached T1   {k_t1 / n * 100:5.1f}%   95% CI {wilson(k_t1, n)}")
     out.append(f"  avg pnl      {d['pnl_pct'].mean():+.1f}%   median {d['pnl_pct'].median():+.1f}%")
+    k_net = int(d["win_net"].sum())
+    out.append(f"  AFTER COSTS  win {k_net / n * 100:5.1f}%   avg {d['net_pnl_pct'].mean():+.1f}%   "
+               f"median {d['net_pnl_pct'].median():+.1f}%   (avg drag "
+               f"{(d['pnl_pct'] - d['net_pnl_pct']).mean():.1f} pts a trade)")
     w, l = d.loc[d["pnl_pct"] > 0, "pnl_pct"], d.loc[d["pnl_pct"] <= 0, "pnl_pct"]
     if len(w) and len(l):
         out.append(f"  avg win {w.mean():+.1f}%  avg loss {l.mean():+.1f}%  payoff ratio {w.mean() / abs(l.mean()):.2f}")
@@ -155,6 +167,8 @@ def report(d: pd.DataFrame, min_n: int = 8) -> str:
         out.append(slice_table(d, col, min_n).to_string(index=False))
     out.append("\nlow_n=True rows are below --min-n: treat as anecdotes, not evidence.")
     out.append("pnl uses last_premium as the exit proxy; compare with your broker fills before acting.")
+    out.append("net pnl assumes the slippage and order size given on the command line; plans do not store "
+               "the bid/ask spread or quantity they traded at.")
     return "\n".join(out)
 
 
@@ -163,14 +177,23 @@ def main(argv=None) -> int:
     ap.add_argument("--csv", help="CSV export of dore_options_plans instead of querying the DB")
     ap.add_argument("--since", default="2026-10-01")
     ap.add_argument("--min-n", type=int, default=8)
+    ap.add_argument("--slippage", type=float, default=None, help="%% of premium lost per fill (default 1.0)")
+    ap.add_argument("--order-value", type=float, default=None, help="₹ premium per order (default 15000)")
     a = ap.parse_args(argv)
+    from dataclasses import replace
+    from utils.option_costs import COST_DEFAULTS
+    costs = COST_DEFAULTS
+    if a.slippage is not None:
+        costs = replace(costs, slippage_pct_per_side=a.slippage)
+    if a.order_value is not None:
+        costs = replace(costs, assumed_order_value=a.order_value)
     if a.csv:
         raw = pd.read_csv(a.csv)
         raw = raw[raw.get("status", "CLOSED") == "CLOSED"]
     else:
         from utils import db
         raw = pd.DataFrame(db.fetch_all(_PLANS_SQL, (a.since,)))
-    print(report(prepare(raw), a.min_n))
+    print(report(prepare(raw, costs), a.min_n))
     return 0
 
 

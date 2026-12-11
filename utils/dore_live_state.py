@@ -116,6 +116,7 @@ class _TechPlanView:
         self.target1 = plan.get("target1")
         self.target2 = plan.get("target2")
         self.confidence_score = plan.get("confidence_score", 0.0)
+        self.structure = plan.get("structure") or "SINGLE"
         self.current_premium = self._live.get("current_premium")
         primary = plan.get("primary") or {}
         self.primary = SimpleNamespace(strike=float(primary.get("strike") or 0.0))
