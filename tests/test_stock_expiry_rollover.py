@@ -15,7 +15,7 @@ from __future__ import annotations
 
 import importlib.util
 import pathlib
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta, timezone
 
 import pandas as pd
 import pytest
@@ -228,21 +228,25 @@ def _bare(status, **kw):
                            created_date=date.today().isoformat(), **kw)
 
 
-def test_cleanup_retires_never_entered_plans_but_leaves_entered_ones_and_index_alone(clock, monkeypatch):
+def test_cleanup_retires_never_entered_plans_but_leaves_entered_ones_alone(clock, monkeypatch):
+    """[2026-12-01, stocks only] A never-entered INDEX plan is now closed too, by the stocks-only sweep."""
     outcomes = []
     monkeypatch.setattr(persistence, "_record_dore_final_outcome", lambda plan: outcomes.append(plan.symbol))
     clock["today"] = THU
     tracked, waiting = _bare(S.TRACKED, strike=100.0), _bare(S.WAITING_FOR_ENTRY, strike=105.0)
     ready = _bare(S.ENTRY_READY, strike=110.0)
-    active = _bare(S.ACTIVE, strike=115.0, entry_locked=10.0, entry_triggered_at="2026-11-30T05:00:00+00:00")
+    # Entered an hour ago: a fixed date eventually ages past the 2-session limit and times out.
+    _recent = (datetime.now(timezone.utc) - timedelta(hours=1)).strftime("%Y-%m-%dT%H:%M:%S+00:00")
+    active = _bare(S.ACTIVE, strike=115.0, entry_locked=10.0, entry_triggered_at=_recent)
     index = _bare(S.WAITING_FOR_ENTRY, strike=120.0, symbol="NIFTY")
     book = {p.contract_key: p for p in (tracked, waiting, ready, active, index)}
     _, upd = enrich_trade_plans_with_persistence([], existing_plans=book)
     closed = {p.contract_key for p in upd if p.status == S.CLOSED}
-    assert closed == {tracked.contract_key, waiting.contract_key, ready.contract_key}
+    assert closed == {tracked.contract_key, waiting.contract_key, ready.contract_key, index.contract_key}
     for p in (tracked, waiting, ready):
         assert p.closed_reason_code == CLOSE_REASON_STALE_NO_ENTRY and "Rolled" in p.closed_reason
-    assert active.status == S.ACTIVE and index.status == S.WAITING_FOR_ENTRY
+    assert index.closed_reason_code == CLOSE_REASON_STALE_NO_ENTRY and "stocks only" in index.closed_reason
+    assert active.status == S.ACTIVE
     assert outcomes == []                                                    # never traded -> no outcome record
 
 

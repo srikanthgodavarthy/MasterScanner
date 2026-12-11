@@ -114,3 +114,11 @@ def test_end_to_end_poor_structural_rr_mints_no_plan():
     # Nothing to persist — enrich_trade_plans_with_persistence() is never
     # even called with this candidate in the real pipeline (utils.
     # dore_options_scan.py only passes through accepted OptionTradePlans).
+
+
+# [2026-12-01] The structural-invalidation exit is OFF by default (an entered plan leaves only at its
+# stop, T2, the 2-session limit or expiry). These tests exercise the exit itself, so switch it on.
+@pytest.fixture(autouse=True)
+def _structural_exit_on(monkeypatch):
+    from utils.dore_options_engine import DORE_OPTIONS_DEFAULTS
+    monkeypatch.setattr(DORE_OPTIONS_DEFAULTS, "enable_structural_invalidation_exit", True)

@@ -19,6 +19,8 @@ level up.
 
 from __future__ import annotations
 
+import pytest
+
 from datetime import datetime, timedelta, timezone
 
 from utils.dore_live_state import _TechPlanView
@@ -242,3 +244,11 @@ def test_structural_fields_default_none_and_serialize_cleanly():
     d = plan.to_db_dict()
     assert d["structural_invalidation_level"] is None
     assert d["structural_target_type"] == ""
+
+
+# [2026-12-01] The structural-invalidation exit is OFF by default (an entered plan leaves only at its
+# stop, T2, the 2-session limit or expiry). These tests exercise the exit itself, so switch it on.
+@pytest.fixture(autouse=True)
+def _structural_exit_on(monkeypatch):
+    from utils.dore_options_engine import DORE_OPTIONS_DEFAULTS
+    monkeypatch.setattr(DORE_OPTIONS_DEFAULTS, "enable_structural_invalidation_exit", True)

@@ -67,11 +67,21 @@ def test_attach_annotates_rows_and_is_fail_soft():
 
 
 # ── end to end through the DORE plan ─────────────────────────────────────────
+# [2026-12-08] enable_sector_strength is OFF by default (memory). The tilt tests switch it on.
+_ON = DoreOptionsSettings(enable_sector_strength=True)
+
+
+def test_sector_strength_is_off_by_default():
+    assert DoreOptionsSettings().enable_sector_strength is False
+
+
 def test_sector_strength_moves_plan_confidence_by_the_tilt_and_only_that():
-    base = _conf(_row(100, CV1_EntryQuality=66))
-    hi = _conf(_row(100, CV1_EntryQuality=66, Sector="IT", SectorStrength=90, SectorStocks=10))
-    lo = _conf(_row(100, CV1_EntryQuality=66, Sector="IT", SectorStrength=10, SectorStocks=10))
-    neutral = _conf(_row(100, CV1_EntryQuality=66, Sector="IT", SectorStrength=50, SectorStocks=10))
+    def _c(row):
+        return _conf_with(row, _ON).confidence_score
+    base = _c(_row(100, CV1_EntryQuality=66))
+    hi = _c(_row(100, CV1_EntryQuality=66, Sector="IT", SectorStrength=90, SectorStocks=10))
+    lo = _c(_row(100, CV1_EntryQuality=66, Sector="IT", SectorStrength=10, SectorStocks=10))
+    neutral = _c(_row(100, CV1_EntryQuality=66, Sector="IT", SectorStrength=50, SectorStocks=10))
     assert neutral == base                                                     # neutral sector changes nothing
     assert hi - base == pytest.approx(4.0, abs=0.11) and base - lo == pytest.approx(4.0, abs=0.11)
 
@@ -90,9 +100,9 @@ def _conf_with(row, settings):
 
 def test_sector_strength_can_be_switched_off_and_is_recorded_on_the_plan():
     row = _row(100, CV1_EntryQuality=66, Sector="IT", SectorStrength=95, SectorStocks=10, SectorDirection="Rotating In")
-    on = _conf_with(row, DoreOptionsSettings())
+    on = _conf_with(row, _ON)
     off = _conf_with(row, DoreOptionsSettings(enable_sector_strength=False))
-    plain = _conf_with(_row(100, CV1_EntryQuality=66), DoreOptionsSettings())
+    plain = _conf_with(_row(100, CV1_EntryQuality=66), _ON)
     assert on.confidence_score - off.confidence_score == pytest.approx(4.5, abs=0.11)
     assert off.confidence_score == plain.confidence_score and off.sector_adj == 0.0
     assert (on.sector, on.sector_strength, on.sector_direction, on.sector_adj) == ("IT", 95.0, "Rotating In", 4.5)
@@ -101,15 +111,15 @@ def test_sector_strength_can_be_switched_off_and_is_recorded_on_the_plan():
 
 def test_max_adj_is_tunable_and_indices_are_never_tilted():
     row = _row(100, CV1_EntryQuality=66, Sector="IT", SectorStrength=100, SectorStocks=10)
-    big = _conf_with(row, DoreOptionsSettings(sector_strength_max_adj=10.0))
-    small = _conf_with(row, DoreOptionsSettings(sector_strength_max_adj=2.0))
+    big = _conf_with(row, DoreOptionsSettings(enable_sector_strength=True, sector_strength_max_adj=10.0))
+    small = _conf_with(row, DoreOptionsSettings(enable_sector_strength=True, sector_strength_max_adj=2.0))
     assert big.confidence_score - small.confidence_score == pytest.approx(8.0, abs=0.11)
 
 
 def test_dore_table_shows_sector_strength_and_the_tilt():
     import pages.scanner as pg
     row = _row(100, CV1_EntryQuality=66, Sector="IT", SectorStrength=95, SectorStocks=10, SectorDirection="Rotating In")
-    d = _conf_with(row, DoreOptionsSettings()).to_dict()
+    d = _conf_with(row, _ON).to_dict()
     html = pg._dore_options_plan_table_html(pd.DataFrame([d]))
     assert ">Sector<" in html and "IT" in html and "95" in html and "+4.5" in html
     none = pg._dore_options_plan_table_html(pd.DataFrame([_conf_with(_row(100, CV1_EntryQuality=66), DoreOptionsSettings()).to_dict()]))

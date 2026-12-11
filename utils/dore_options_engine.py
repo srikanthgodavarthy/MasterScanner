@@ -1978,7 +1978,9 @@ class OptionTradePlan:
     # already computed above; none of them add a new computation.
     leadership:             Optional[str] = None    # "Bullish (EMA9>EMA21)" / "Bearish (EMA9<EMA21)"
     technical_recommendation: Optional[str] = None  # e.g. "BUY CE — High Confidence (Breakout)"
-    risk_reward_ratio:      Optional[float] = None  # == primary.risk_reward_ratio, restated at top level
+    # (Target 2 - entry premium) / (entry premium - stop-loss premium): the reward and risk of the
+    # exits the plan actually uses. The old value-at-expiry ratio is kept as expiry_risk_reward_ratio.
+    risk_reward_ratio:      Optional[float] = None
     setup_type:             Optional[str] = None    # PULLBACK | BREAKOUT | CONTINUATION | BASE_BUILDING — see setup_aware_conviction()
     # [2026-08-07] The other two formulas' scores — kept for diagnostics/
     # UI transparency (e.g. "won Breakout 78 vs Pullback 61") and any
@@ -2207,6 +2209,9 @@ class OptionTradePlan:
     gamma_blast:              Optional[dict] = None
 
     pop_iv:                   Optional[float] = None   # IV behind probability_of_profit
+    # Reference only: intrinsic value at the Target Price AT EXPIRY against the full premium.
+    # Not how the plan exits (stop / T2 / 2-session limit), so it is not the headline R:R.
+    expiry_risk_reward_ratio: Optional[float] = None
 
     # [2026-12-08] Sector strength tilt applied to confidence_score (points; 0.0 when unavailable/off).
     sector:                   Optional[str]   = None
@@ -2695,6 +2700,20 @@ def _effective_capture_ratio(
             blended += settings.iv_low_capture_adjust
 
     return max(settings.capture_ratio_floor, min(settings.capture_ratio_ceiling, blended))
+
+
+def _exit_risk_reward(entry: Optional[float], stop_loss: Optional[float],
+                      target2: Optional[float]) -> Optional[float]:
+    """(T2 - entry) / (entry - SL) in premium terms -- the plan's own exits. None when the
+    levels are missing or the stop is not below the entry."""
+    try:
+        entry, stop_loss, target2 = float(entry), float(stop_loss), float(target2)
+    except (TypeError, ValueError):
+        return None
+    risk = entry - stop_loss
+    if risk <= 0:
+        return None
+    return round(max(0.0, target2 - entry) / risk, 2)
 
 
 def _round_to_strike(price: float, interval: float) -> float:
@@ -4581,7 +4600,8 @@ def compute_dore_trade_plan(
         premium_change_pct=premium_change_pct,
         leadership=leadership,
         technical_recommendation=technical_recommendation,
-        risk_reward_ratio=primary.risk_reward_ratio,
+        risk_reward_ratio=_exit_risk_reward(primary.premium, stop_loss, target2),
+        expiry_risk_reward_ratio=primary.risk_reward_ratio,
         setup_type=sig.setup_type,
         sector=sig.sector or None,
         sector_strength=sig.sector_strength,

@@ -1,6 +1,8 @@
 """[2026-11-10, SG report: a NIFTY recommendation vanished] The DORE Active Plans tab must
-render its Pre-entry and Recently Retired panels on EVERY path -- including when the main
-table has nothing to list (they used to sit after early returns)."""
+render its closed-plans panel on EVERY path -- including when the main table has nothing to
+list (it used to sit after early returns).
+[2026-12-01, SG: "pre-entry - not required"] The Pre-entry panel is gone: the main table lists
+ACTIVE plans only, and the closed panel lists entered plans that exited (T1/T2/SL/timeout)."""
 from __future__ import annotations
 
 from unittest.mock import MagicMock
@@ -29,10 +31,11 @@ def harness(monkeypatch):
     monkeypatch.setattr(sc, "st", st)
     monkeypatch.setattr(sb, "_is_available", lambda: True)
     monkeypatch.setattr(sc, "_render_dore_inactive_remove_controls", lambda df: None)
-    calls = {"closed": 0, "never": 0}
+    calls = {"closed": 0, "never": 0, "exits_only": None}
 
-    def _closed(limit=15, entered_only=True):
+    def _closed(limit=15, entered_only=True, exits_only=False):
         calls["closed"] += 1
+        calls["exits_only"] = exits_only
         return pd.DataFrame()
 
     def _never(limit=30):
@@ -51,33 +54,37 @@ def _expander_titles(st):
     return [c.args[0] for c in st.expander.call_args_list]
 
 
-def test_nothing_listed_still_renders_pre_entry_and_both_closed_lists(harness):
+_CLOSED = "Recently Closed Plans"
+
+
+def test_nothing_listed_still_renders_the_closed_panel_and_no_pre_entry_panel(harness):
     st, calls, set_ = harness
     set_({"k": object()}, [_row("NIFTY", "ENTRY_READY"), _row("WIPRO", "WAITING_FOR_ENTRY")])
     sc._render_dore_options_active_plans_tab()
     st.info.assert_called()                                            # "No ACTIVE plans..." message
     titles = _expander_titles(st)
-    assert any("Pre-entry plans not shown above (2)" in t for t in titles)
-    assert any("Recently Retired" in t for t in titles)
-    assert calls == {"closed": 1, "never": 1}                          # both lists loaded
+    assert any(_CLOSED in t for t in titles)
+    assert not any("Pre-entry" in t for t in titles)
+    assert calls == {"closed": 1, "never": 0, "exits_only": True}      # exits only; never-entered not loaded
 
 
 def test_no_open_plans_still_renders_the_closed_panel(harness):
     st, calls, set_ = harness
     set_({}, [])
     sc._render_dore_options_active_plans_tab()
-    assert any("Recently Retired" in t for t in _expander_titles(st))
+    assert any(_CLOSED in t for t in _expander_titles(st))
     assert not any("Pre-entry" in t for t in _expander_titles(st))
-    assert calls == {"closed": 1, "never": 1}
+    assert calls["closed"] == 1
 
 
-def test_mixed_rows_list_active_and_keep_the_rest_in_pre_entry(harness):
+def test_mixed_rows_list_active_only(harness):
     st, calls, set_ = harness
     set_({"k": object()}, [_row("A", "ACTIVE", lifecycle_group="ACTIVE", entry_locked=10.0),
                            _row("NIFTY", "WAITING_FOR_ENTRY")])
     sc._render_dore_options_active_plans_tab()
     assert st.tabs.called                                              # main table rendered
-    assert any("Pre-entry plans not shown above (1)" in t for t in _expander_titles(st))
+    assert not any("Pre-entry" in t for t in _expander_titles(st))
+    assert any(_CLOSED in t for t in _expander_titles(st))
 
 
 # ── [2026-11-26] table size stays at 10; the rest go to a collapsed panel ─────

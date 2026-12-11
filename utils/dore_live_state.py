@@ -249,7 +249,9 @@ def _live_quote_for_plan(plan: dict, quote: Optional[dict], spot: Optional[float
         "iv": None,
         "probability_of_profit": pop,
         "entry_trigger_status": _entry_trigger_status(current_premium, entry_zone),
-        "current_risk_reward": _current_risk_reward(current_premium, plan.get("stop_loss"), plan.get("target1")),
+        # T2 is the only exit that books profit (T1 just moves the stop to breakeven).
+        "current_risk_reward": _current_risk_reward(current_premium, plan.get("stop_loss"),
+                                                    plan.get("target2") or plan.get("target1")),
         # [Structural SMC trade geometry, 2026-08-16, DORE §3] The
         # underlying's live spot for THIS refresh cycle — fetched
         # unconditionally above for both fresh and carried-forward plans

@@ -97,3 +97,20 @@ def test_every_tier_pop_matches_its_own_strike_and_premium():
         assert cand.probability_of_profit == breakeven_pop(
             plan.current_price, cand.strike, cand.premium, plan.direction == "CE",
             iv_pct=cand.pop_iv, years=years_to_expiry("2026-12-29"))
+
+
+# ── R:R follows the plan's own exits ─────────────────────────────────────────
+def test_exit_risk_reward_uses_stop_and_target2_premiums():
+    from utils.dore_options_engine import _exit_risk_reward
+    assert _exit_risk_reward(100.0, 70.0, 160.0) == 2.0          # (160-100)/(100-70)
+    assert _exit_risk_reward(100.0, 100.0, 160.0) is None        # no risk -> undefined
+    assert _exit_risk_reward(None, 70.0, 160.0) is None
+    assert _exit_risk_reward(100.0, 70.0, 90.0) == 0.0           # capped target below entry -> no reward
+
+
+def test_live_current_risk_reward_is_measured_to_target2():
+    from utils.dore_live_state import _live_quote_for_plan
+    plan = {"symbol": "TESTCO", "direction": "CE", "strike": 100.0, "expiry": "2099-01-01",
+            "stop_loss": 7.0, "target1": 13.0, "target2": 16.0, "entry_zone": [9.5, 10.5]}
+    out = _live_quote_for_plan(plan, {"ltp": 10.0}, 100.0)
+    assert out["current_risk_reward"] == 2.0                      # (16-10)/(10-7), not (13-10)/(10-7)

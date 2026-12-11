@@ -122,9 +122,9 @@ def test_days_active_uses_the_ist_date(monkeypatch):
 
 
 # ── Portfolio cap enforced at activation ─────────────────────────
-# [2026-11-26] The cap is OFF by default now (MAX_ACTIVE_DORE_OPTIONS_PLANS = None). These tests
-# exercise the cap itself, so they switch it back on to the old value with the `capped` fixture;
-# the no-cap default has its own tests at the end of this section.
+# [2026-12-01] The cap is back ON by default (MAX_ACTIVE_DORE_OPTIONS_PLANS = 10), and a full book no
+# longer retires its weakest entered plan (active_cap_retires_weakest = False). The `capped` fixture
+# pins the cap so these tests don't move if the constant does; `retiring` switches eviction back on.
 CAP = 10
 
 
@@ -183,7 +183,13 @@ def test_full_book_and_not_materially_better_blocks_activation_not_minting(clock
     assert not clock_open and all(p.status == S.ACTIVE for p in held.values())   # nobody evicted
 
 
-def test_full_book_and_materially_better_retires_the_weakest_at_activation(clock_open, capped):
+@pytest.fixture
+def retiring(monkeypatch):
+    from utils.dore_options_engine import DORE_OPTIONS_DEFAULTS
+    monkeypatch.setattr(DORE_OPTIONS_DEFAULTS, "active_cap_retires_weakest", True)
+
+
+def test_full_book_and_materially_better_retires_the_weakest_at_activation(clock_open, capped, retiring):
     held = _held(CAP, 60.0)
     held["HELD3|CE|103.0|" + next(iter(held.values())).expiry].confidence_at_entry = 40.0   # clear weakest
     _, upd = enrich_trade_plans_with_persistence([_candidate(88.0)], existing_plans=held)
@@ -208,22 +214,23 @@ def test_minting_a_tracked_candidate_never_evicts_while_activation_is_blocked(mo
     assert not spy and all(p.status == S.ACTIVE for p in held.values())
 
 
-def test_default_has_no_cap_so_every_triggered_plan_enters_and_nobody_is_retired(clock_open):
-    """The case behind the change: a full-looking book (12 entered plans at 64.5) no longer stops a
-    66-confidence plan (BANKNIFTY's value) that meets every entry condition. (The harness symbol is
-    a stock, whose tracking floor is 65, so 58.3 would not even mint here.)"""
-    assert per.MAX_ACTIVE_DORE_OPTIONS_PLANS is None
-    held = _held(12, 64.5)
-    _, upd = enrich_trade_plans_with_persistence([_candidate(66.2)], existing_plans=held)
+def test_default_cap_is_ten_and_a_full_book_never_retires_an_entered_plan(clock_open):
+    """[2026-12-01, SG: "Total 10 - high conviction stocks only active"] Default cap 10, no eviction:
+    an entered plan leaves only through its own exits, even when a much stronger candidate arrives."""
+    from utils.dore_options_engine import DoreOptionsSettings
+    assert per.MAX_ACTIVE_DORE_OPTIONS_PLANS == 10
+    assert DoreOptionsSettings().active_cap_retires_weakest is False
+    held = _held(10, 40.0)
+    _, upd = enrich_trade_plans_with_persistence([_candidate(95.0)], existing_plans=held)
     new = [p for p in upd if p.symbol == "TESTCO"][0]
-    assert new.status == S.ACTIVE and not (new.activation_blocked_reason or "")
+    assert new.status != S.ACTIVE and "Portfolio full" in (new.activation_blocked_reason or "")
     assert not clock_open and all(p.status == S.ACTIVE for p in held.values())      # nothing retired
-    assert per._count_active({**held, new.contract_key: new}) == 13
 
 
-def test_the_cap_can_still_be_switched_back_on(clock_open, capped):
+def test_the_cap_blocks_a_high_conviction_candidate_with_a_clear_reason(clock_open, capped):
+    # 95 clears the 75 high-conviction entry bar, so the only thing stopping it is the full book.
     held = _held(CAP, 64.5)
-    _, upd = enrich_trade_plans_with_persistence([_candidate(66.2)], existing_plans=held)
+    _, upd = enrich_trade_plans_with_persistence([_candidate(95.0)], existing_plans=held)
     new = [p for p in upd if p.symbol == "TESTCO"][0]
     assert new.status != S.ACTIVE and "Portfolio full (10 active)" in (new.activation_blocked_reason or "")
 

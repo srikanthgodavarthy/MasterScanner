@@ -61,7 +61,7 @@ def test_close_inactive_closes_like_the_sweep(monkeypatch):
     out = close_inactive_plans({old.contract_key: old}, [old.contract_key])
     assert out == [old]
     assert old.status == DoreOptionsPlanStatus.CLOSED
-    assert old.closed_reason == f"Max holding period ({MAX_DORE_OPTIONS_PLAN_AGE_DAYS}d)"
+    assert old.closed_reason == f"Max holding period ({MAX_DORE_OPTIONS_PLAN_AGE_DAYS} sessions)"
     assert old.closed_reason_code == "TIMEOUT" and old.closed_at
 
 

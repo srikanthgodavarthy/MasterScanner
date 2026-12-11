@@ -26,7 +26,7 @@ import pages.scanner as sc
 from utils.dore_options_engine import DORE_OPTIONS_DEFAULTS
 from utils.dore_options_persistence import (
     DoreOptionsPlan, DoreOptionsPlanStatus as S, active_plan_rows, high_conviction_threshold,
-    is_high_conviction_entry,
+    is_high_conviction_entry, _today_str,
 )
 
 
@@ -34,6 +34,9 @@ from utils.dore_options_persistence import (
 def _restore():
     keys = ("primary_table_show_entry_recommendations", "primary_table_min_confidence", "primary_table_min_confidence_index")
     old = {k: getattr(DORE_OPTIONS_DEFAULTS, k) for k in keys}
+    # [2026-12-01] The switch is OFF by default (ACTIVE-only table). These tests exercise the
+    # opt-in ENTRY-recommendation rows, so they switch it on; the default is pinned separately.
+    DORE_OPTIONS_DEFAULTS.primary_table_show_entry_recommendations = True
     yield
     for k, v in old.items():
         setattr(DORE_OPTIONS_DEFAULTS, k, v)
@@ -46,6 +49,11 @@ def _row(symbol="TCS", status="IN_ENTRY_ZONE", conf=80.0, blocked="", inactive=F
 
 
 # ── thresholds ──────────────────────────────────────────────────────────────
+def test_entry_recommendations_are_off_by_default():
+    from utils.dore_options_engine import DoreOptionsSettings
+    assert DoreOptionsSettings().primary_table_show_entry_recommendations is False
+
+
 def test_defaults_and_index_vs_stock_threshold():
     assert (DORE_OPTIONS_DEFAULTS.primary_table_min_confidence, DORE_OPTIONS_DEFAULTS.primary_table_min_confidence_index) == (75.0, 60.0)
     assert high_conviction_threshold("TCS") == 75.0
@@ -156,7 +164,7 @@ def test_table_renders_recommendation_above_active_with_the_conviction_dot():
 def test_active_plan_rows_carry_the_blocked_reason():
     plan = DoreOptionsPlan(symbol="TCS", direction="CE", strike=100.0, expiry="2026-12-29", status=S.IN_ENTRY_ZONE,
                            confidence_at_entry=80.0, activation_blocked_reason="Underlying not above EMA9",
-                           created_date="2026-12-01")
+                           created_date=_today_str())   # a fixed date goes stale -> inactive
     (row,) = active_plan_rows({plan.contract_key: plan})
     assert row["activation_blocked_reason"] == "Underlying not above EMA9"
     assert is_high_conviction_entry(row) is False                                         # and so it stays in the panel
