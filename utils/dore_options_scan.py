@@ -191,6 +191,18 @@ def _calendar_days_to_expiry(expiry_str: str) -> int:
     return calendar_days_to_expiry(expiry_str)
 
 
+def _futures_basis(spot_df, fut_df) -> Optional[float]:
+    """Futures close minus spot close on their latest common date, else None
+    (the engine then falls back to the last close of each series)."""
+    try:
+        s = {pd.Timestamp(i).date(): float(v) for i, v in spot_df["close"].items()}
+        f = {pd.Timestamp(i).date(): float(v) for i, v in fut_df["close"].items()}
+        last = max(s.keys() & f.keys())
+        return f[last] - s[last]
+    except Exception:
+        return None
+
+
 def _days_to_expiry(expiry_str: str) -> int:
     """Holiday-adjusted days to expiry — delegates to utils.nse_calendar
     (the single DTE implementation). See that module for semantics."""
@@ -593,6 +605,9 @@ def top_dore_trade_plans(
         else:
             fut_closes, fut_highs, fut_lows, fut_opens = None, None, None, None
 
+        # Basis from the last date BOTH series have, so a lagging series can't distort it.
+        futures_basis = _futures_basis(df, fut_df)
+
         dte = _days_to_expiry(option_data.get("expiry", ""))
         calendar_dte = _calendar_days_to_expiry(option_data.get("expiry", ""))
         regime = scan_row.get("regime") or scan_row.get("_nifty_regime") or scan_row.get("MarketRegime")
@@ -604,7 +619,7 @@ def top_dore_trade_plans(
             symbol=symbol, market_regime=regime, iv=iv_ctx,
             high_prices=highs, low_prices=lows, open_prices=opens,
             futures_close_prices=fut_closes, futures_high_prices=fut_highs, futures_low_prices=fut_lows,
-            futures_open_prices=fut_opens,
+            futures_open_prices=fut_opens, futures_basis=futures_basis,
         )
         if isinstance(result, OptionTradePlan):
             # [2026-08-08, SG request] "PB" when this symbol only made

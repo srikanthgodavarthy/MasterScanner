@@ -147,7 +147,7 @@ def test_smc_direction_falls_back_to_ema_when_evidence_below_threshold():
     row = _base_row(close_spot[-1], bullish=True)
 
     n = 30
-    fc = list(100 * (1.004 ** np.arange(n)))            # mild steady uptrend, no event
+    fc = list(close_spot[-1] * (1.004 ** (np.arange(n) - (n - 1))))   # ends at spot (realistic basis)            # mild steady uptrend, no event
     fo = fc[:]
     fh = [c + 0.2 for c in fc]
     fl = [c - 0.2 for c in fc]

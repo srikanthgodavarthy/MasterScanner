@@ -56,6 +56,7 @@ from typing import Optional, Sequence
 import pandas as pd
 
 from utils.smc_engine import BULLISH, OrderBlock   # noqa: F401 (OrderBlock imported for type use)
+from utils.option_pop import breakeven_pop, probability_itm
 
 logger = logging.getLogger(__name__)
 
@@ -184,6 +185,12 @@ class DoreOptionsSettings:
     # trade GEOMETRY once a direction exists; this one decides whether
     # structure is trusted to SUPPLY the direction at all).
     smc_direction_min_evidence_tier: int = 2
+
+    # Futures bars are shifted by (futures close - spot close) before the SMC
+    # read, so every order-block / pivot / target level is in SPOT terms. A
+    # basis larger than this (% of spot) means the two series don't belong
+    # together (stale bars, corporate action); the read then uses spot bars.
+    max_futures_basis_pct: float = 5.0
 
     # ── Stage 3: Confidence modifiers ───────────────────────────
     rsi_bull_min: float = 55.0
@@ -1885,7 +1892,7 @@ class StrikeCandidate:
     label:                 str      # Conservative / Balanced / Aggressive
     strike:                float
     premium:               Optional[float]
-    probability_of_profit: float
+    probability_of_profit: Optional[float]   # beyond breakeven at expiry
     delta_approx:          float
     risk:                  Optional[float]     # premium paid (max loss, long options)
     reward:                Optional[float]     # approx reward to Target Price
@@ -1894,6 +1901,7 @@ class StrikeCandidate:
     # evaluate_candidate_greeks(). None when the chain carried no Greeks
     # for this strike or settings.enable_greeks_diagnostics is False.
     greeks:                Optional[dict] = None
+    pop_iv:                Optional[float] = None   # IV used for POP
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -1930,7 +1938,7 @@ class OptionTradePlan:
     target2:              Optional[float]
     exit_before_expiry:   str
 
-    probability_of_profit: float               # primary's POP
+    probability_of_profit: Optional[float]     # primary's POP (beyond breakeven at expiry)
     confidence_score:      float               # final DORE score
     qualification_score:   float
 
@@ -2198,6 +2206,8 @@ class OptionTradePlan:
     # WATCH | BLAST. None when disabled or when the detector failed.
     gamma_blast:              Optional[dict] = None
 
+    pop_iv:                   Optional[float] = None   # IV behind probability_of_profit
+
     # [2026-12-08] Sector strength tilt applied to confidence_score (points; 0.0 when unavailable/off).
     sector:                   Optional[str]   = None
     sector_strength:          Optional[float] = None
@@ -2252,7 +2262,7 @@ class OptionTradePlan:
             "Target", f"{self.target_price:g}",
             "Market Regime", self.market_regime or "unknown",
             "",
-            "Probability of Profit", f"{self.probability_of_profit:.0f}%",
+            "Probability of Profit", f"{self.probability_of_profit or 0:.0f}%",
             "Confidence Score", f"{self.confidence_score:.0f}",
             "",
             "Reason", "",
@@ -2693,14 +2703,6 @@ def _round_to_strike(price: float, interval: float) -> float:
     return round(round(price / interval) * interval, 2)
 
 
-def _probability_of_profit(offset: float, expected_move: float) -> float:
-    """Normal-tail approximation off MasterScanner's Expected Move,
-    treated as a 1-sigma range: P(profit) ~= 1 - Phi(z). Deliberately
-    simple/explainable — not a Black-Scholes delta model."""
-    z = abs(offset) / expected_move if expected_move > 0 else 1.0
-    return max(5.0, min(95.0, 100.0 * 0.5 * math.erfc(z / math.sqrt(2))))
-
-
 def _iv_skew_caution(ce_iv: Optional[float], pe_iv: Optional[float], dir_: str,
                       settings: DoreOptionsSettings) -> Optional[str]:
     """
@@ -2793,7 +2795,6 @@ def select_strikes(
             "strike": strike,
             "offset": round(offset, 2),
             "capture_ratio": round(capture, 3),
-            "probability_of_profit": round(_probability_of_profit(offset, sig.expected_move), 1),
         }
 
     # [Sprint 2 — Strike Clustering, 2026-08-06] For a low-volatility
@@ -2839,7 +2840,6 @@ def select_strikes(
             bumped_offset = abs(bumped_strike - sig.current_price)
             cur["strike"] = bumped_strike
             cur["offset"] = round(bumped_offset, 2)
-            cur["probability_of_profit"] = round(_probability_of_profit(bumped_offset, sig.expected_move), 1)
             # capture_ratio left as originally computed — it's the input
             # that drove the offset calc, not a function of the final
             # (possibly nudged) strike; recomputing it from the bumped
@@ -3569,12 +3569,24 @@ def _build_candidate(label: str, strike_data: dict, dir_: str, chain: OptionChai
 
     # [2026-10-23, Greeks Phase 1] Observation only -- fail-soft, never
     # touches `ok`, quality scores, risk/reward or anything else above.
+    # Probabilities come from the FINAL strike (after any anchor / nudge), never
+    # from strike_data, which can describe the strike that was replaced.
+    is_call = dir_ == CE
+    itm_prob = probability_itm(sig.current_price, strike, is_call, sig.expected_move)
+    leg_iv = GreeksQuote.from_chain_row(row or {}, dir_).iv or (chain.ce_iv if is_call else chain.pe_iv)
+    atr_move = sig.atr_expected_move or sig.expected_move
+    pop = breakeven_pop(
+        sig.current_price, strike, premium if premium_ok else None, is_call,
+        iv_pct=leg_iv, years=years_to_expiry,
+        fallback_move=atr_move / settings.greeks_atr_to_sigma_ratio if atr_move else None,
+    )
+
     greeks = None
     if settings.enable_greeks_diagnostics and premium_ok and premium and row:
         try:
             greeks = evaluate_candidate_greeks(
                 row, dir_, premium, strike, sig, settings,
-                proxy_delta=strike_data["probability_of_profit"] / 100.0,
+                proxy_delta=itm_prob / 100.0,
                 calendar_dte=calendar_dte,
                 years_to_expiry=years_to_expiry,
                 theta_verdict=theta_verdict,
@@ -3588,8 +3600,9 @@ def _build_candidate(label: str, strike_data: dict, dir_: str, chain: OptionChai
         label=label,
         strike=strike,
         premium=premium,
-        probability_of_profit=strike_data["probability_of_profit"],
-        delta_approx=round(strike_data["probability_of_profit"] / 100.0, 2),
+        probability_of_profit=pop,
+        delta_approx=round(itm_prob / 100.0, 2),
+        pop_iv=leg_iv,
         risk=risk,
         reward=reward,
         risk_reward_ratio=rr,
@@ -3636,6 +3649,7 @@ def compute_dore_trade_plan(
     futures_low_prices: Optional[Sequence[float]] = None,
     futures_open_prices: Optional[Sequence[float]] = None,
     calendar_dte: Optional[int] = None,
+    futures_basis: Optional[float] = None,
 ):
     """Runs the full pipeline for one symbol and returns an
     OptionTradePlan (default output, Improvement #9) or a
@@ -3803,9 +3817,18 @@ def compute_dore_trade_plan(
                   len(low_prices or []), len(close_prices or []))
     if futures_open_prices is not None and futures_high_prices and futures_low_prices \
             and futures_close_prices and _fut_n >= 5:
-        _smc_source = "Futures"
-        _smc_open, _smc_high, _smc_low, _smc_close, _smc_n = (
-            futures_open_prices, futures_high_prices, futures_low_prices, futures_close_prices, _fut_n)
+        _basis = futures_basis
+        if _basis is None and close_prices:
+            _basis = float(futures_close_prices[-1]) - float(close_prices[-1])
+        if _basis is not None and sig.current_price > 0 \
+                and abs(_basis) / sig.current_price * 100.0 <= settings.max_futures_basis_pct:
+            _smc_source = "Futures"
+            _smc_open, _smc_high, _smc_low, _smc_close = (
+                [float(v) - _basis for v in series] for series in
+                (futures_open_prices, futures_high_prices, futures_low_prices, futures_close_prices))
+            _smc_n = _fut_n
+    if _smc_source == "Futures":
+        pass
     elif open_prices is not None and high_prices and low_prices and _spot_n >= 5:
         _smc_source = "Spot"
         _smc_open, _smc_high, _smc_low, _smc_close, _smc_n = (
@@ -4037,7 +4060,8 @@ def compute_dore_trade_plan(
                             f"{_anchor_dist / sig.current_price * 100:.1f}% from spot exceeds the "
                             f"{_gamma_max_offset_pct(dte, settings) * 100:.1f}% cap for {dte} DTE")
                     else:
-                        strikes[CONSERVATIVE] = {**strikes[CONSERVATIVE], "strike": _anchor_strike}
+                        strikes[CONSERVATIVE] = {**strikes[CONSERVATIVE], "strike": _anchor_strike,
+                                                 "offset": round(_anchor_dist, 2)}
                         _anchor_applied = True
                 except ChainDataError:
                     pass   # chain has nothing near the anchor -- keep select_strikes()'s own value, don't fabricate one
@@ -4096,9 +4120,6 @@ def compute_dore_trade_plan(
                             **strikes[_label],
                             "strike": _tier_strike,
                             "offset": round(_tier_offset, 2),
-                            "probability_of_profit": round(
-                                _probability_of_profit(_tier_offset, sig.expected_move), 1
-                            ),
                         }
 
             # ── Structural target discovery + RR (DORE §4/§6) ───────
@@ -4282,7 +4303,7 @@ def compute_dore_trade_plan(
             entry_quality=sig.entry_quality,
         )
 
-    expiry_suit = _expiry_suitability(dte, candidates[_primary_label].probability_of_profit)
+    expiry_suit = _expiry_suitability(dte, candidates[_primary_label].delta_approx * 100.0)
     score = final_score(sig, mom, primary_oi_quality, expiry_suit, primary_premium_quality, settings)
     # [2026-12-08] Sector strength tilt -- additive, direction-aware, zero at neutral (see settings docstring).
     sector_adj = 0.0
@@ -4540,6 +4561,7 @@ def compute_dore_trade_plan(
         target2=target2,
         exit_before_expiry=_exit_before_expiry_rule(dte),
         probability_of_profit=primary.probability_of_profit,
+        pop_iv=primary.pop_iv,
         confidence_score=score,
         qualification_score=qual_score,
         conviction=sig.conviction,

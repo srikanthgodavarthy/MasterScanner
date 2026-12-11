@@ -64,6 +64,9 @@ from datetime import datetime, timezone
 from types import SimpleNamespace
 from typing import Optional
 
+from utils.nse_calendar import years_to_expiry
+from utils.option_pop import breakeven_pop
+
 logger = logging.getLogger(__name__)
 
 _INDICES = ("NIFTY", "SENSEX", "BANKNIFTY")
@@ -73,21 +76,6 @@ _INDICES = ("NIFTY", "SENSEX", "BANKNIFTY")
 # against) rather than refreshing premiums against a technical read that
 # no longer reflects the market. Four missed 5-minute cycles.
 MAX_TECHNICAL_PLAN_STALENESS_SECS = 20 * 60
-
-
-def _probability_of_profit(offset: float, expected_move: float) -> float:
-    """Local copy of utils.dore_options_engine._probability_of_profit's
-    formula (kept private there) — recomputing POP from a fresh spot
-    distance is cheap arithmetic, not a technical recalculation, so it's
-    fine to do every 60s. Falls back gracefully to 50 when expected_move
-    is 0/unknown."""
-    if not expected_move:
-        return 50.0
-    try:
-        ratio = max(0.0, min(2.0, offset / expected_move))
-        return round(max(5.0, min(95.0, 70.0 - ratio * 30.0)), 1)
-    except Exception:
-        return 50.0
 
 
 class _TechPlanView:
@@ -225,9 +213,23 @@ def _live_quote_for_plan(plan: dict, quote: Optional[dict], spot: Optional[float
         except Exception:
             premium_change_pct = None
 
+    # Same function as the 5-min engine, refreshed with this tick's spot and premium.
     pop = plan.get("probability_of_profit")
-    if spot and expected_move:
-        pop = _probability_of_profit(abs(float(spot) - strike), float(expected_move))
+    from utils.dore_options_engine import DORE_OPTIONS_DEFAULTS
+    if spot and current_premium:
+        is_call = direction == "CE"
+        iv = plan.get("pop_iv") or plan.get("ce_iv" if is_call else "pe_iv")
+        try:
+            years = years_to_expiry(plan.get("expiry", ""))
+        except Exception:
+            years = None
+        fresh = breakeven_pop(
+            float(spot), strike, float(current_premium), is_call, iv_pct=iv, years=years,
+            fallback_move=float(expected_move) / DORE_OPTIONS_DEFAULTS.greeks_atr_to_sigma_ratio
+            if expected_move else None,
+        )
+        if fresh is not None:
+            pop = fresh
 
     return {
         "current_premium": current_premium,
