@@ -1220,8 +1220,11 @@ def upsert_dore_options_plans_batch(plans: list[dict]) -> bool:
         dropped: set = set()
         last_exc = exc
         for _ in range(len(_DORE_OPTIONAL_COLUMN_GROUPS)):
+            # First line only: the rest of a Postgres error quotes a slice of the SQL,
+            # which names neighbouring columns and would drop groups that DO exist.
+            head = str(last_exc).split("\n")[0]
             missing = [g for g in _DORE_OPTIONAL_COLUMN_GROUPS
-                       if any(c in str(last_exc) for c in g) and not set(g) <= dropped]
+                       if any(c in head for c in g) and not set(g) <= dropped]
             if not missing:
                 break
             for g in missing:

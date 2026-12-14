@@ -670,7 +670,9 @@ def _gate_inputs_at_mint(row) -> dict:
                              ("greeks_iv_at_mint", "iv"), ("greeks_be_sigma_at_mint", "be_sigma"),
                              ("greeks_t1_sigma_req_at_mint", "t1_sigma_req")):
                 v = g.get(key)
-                if isinstance(v, (int, float)) and not isinstance(v, bool) and v == v:
+                # abs < 1e5: the columns are numeric(8,x); one larger value would fail the
+                # whole plan upsert ("numeric field overflow" names no column to drop).
+                if isinstance(v, (int, float)) and not isinstance(v, bool) and v == v and abs(v) < 1e5:
                     out[col] = float(v)
     except Exception:
         pass
