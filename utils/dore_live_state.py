@@ -273,6 +273,32 @@ def _live_quote_for_plan(plan: dict, quote: Optional[dict], spot: Optional[float
 
 
 def refresh_dore_live_state(cfg=None) -> dict:
+    """60-second position refresh. Its Upstox calls run at CRITICAL priority (utils.upstox_budget): the
+    5-minute scan's bulk traffic may never starve it."""
+    from utils.upstox_budget import critical
+    with critical():
+        return _refresh_dore_live_state(cfg)
+
+
+def _needs_live_quote(p: dict, tracked_keys: set, key_fn) -> bool:
+    """[2026-12-14] Does this plan need a live option quote this minute?  Yes if it is already tracked
+    in the DB (open: can trigger entry / exit), was carried forward, or could ever be tracked, i.e. it
+    passes activation_eligibility() (high-conviction stock, not a spread). The rest -- indices and
+    sub-threshold plans -- can never enter, so their live premium is display-only and costs an
+    option-chain call per underlying every minute against Upstox's 2,000-per-30-minutes cap."""
+    if p.get("_carried_forward"):
+        return True
+    if key_fn(p.get("symbol"), p.get("direction"), (p.get("primary") or {}).get("strike"), p.get("expiry")) in tracked_keys:
+        return True
+    try:
+        from utils.dore_options_persistence import activation_eligibility
+        return bool(activation_eligibility(p.get("symbol"), p.get("confidence_score"),
+                                           structure=p.get("structure"))[0])
+    except Exception:
+        return True   # fail open: a bug here must not silence a plan
+
+
+def _refresh_dore_live_state(cfg=None) -> dict:
     """Stage 2 entry point — mirrors utils.dore_options_scan.
     compute_dore_technical_plans()'s role for the snapshot-cycle wiring,
     but reads "dore_technical_plans" instead of "live_scanner" and does
@@ -403,14 +429,24 @@ def refresh_dore_live_state(cfg=None) -> dict:
 
     stock_symbols = [p.get("symbol") for p in plans if p.get("symbol") and p.get("symbol") not in _INDICES]
     index_symbols = sorted({p.get("symbol") for p in plans if p.get("symbol") in _INDICES})
+    # (stock spots are one batched call for all symbols and index spots are 3 calls, so these stay as is)
 
     # Exact-contract LTP/prev_close for every plan — the correct fetch
     # for THIS purpose (see _live_quote_for_plan's docstring for why the
     # old ATM-batch/highest-OI-strike combo this replaced was wrong for
     # indices and silently approximate for stocks).
+    _tracked_keys = {
+        _key(db_plan.symbol, db_plan.direction, db_plan.strike, db_plan.expiry)
+        for db_plan in existing_plans.values() if db_plan.is_open()
+    }
+    _only_tradeable = getattr(DORE_OPTIONS_DEFAULTS, "live_refresh_tradeable_only", True)
+    live_plans = [p for p in plans if (not _only_tradeable) or _needs_live_quote(p, _tracked_keys, _key)]
+    if len(live_plans) < len(plans):
+        logger.info("[dore_live_state] live quotes for %d of %d plans (tracked / high-conviction only; "
+                    "the rest cannot enter)", len(live_plans), len(plans))
     plan_keys = [
         (p.get("symbol"), p.get("direction"), float(((p.get("primary") or {}).get("strike")) or 0.0), p.get("expiry"))
-        for p in plans if p.get("symbol")
+        for p in live_plans if p.get("symbol")
     ]
     quotes = fetch_open_plan_option_quotes(tuple(plan_keys)) if plan_keys else {}
 

@@ -117,16 +117,21 @@ _MIN_SPACING_S     = 0.05   # floor between request *starts*, process-wide (~20 
 _MAX_RETRIES       = 3
 _RETRY_BASE_S      = 1.5
 
+from utils.upstox_budget import BUDGET as _BUDGET   # noqa: E402  (shared per-minute / per-30-min budget)
+
 _spacing_lock = threading.Lock()
 _last_call_ts = [0.0]
 
 
-def _wait_for_spacing() -> None:
+def _wait_for_spacing(tag: str = "http") -> bool:
+    """Space request STARTS (~20/s) and reserve a slot in the shared per-minute / per-30-minute budget
+    (utils.upstox_budget). Returns False when the budget refused the call: the caller must NOT send it."""
     with _spacing_lock:
         elapsed = time.monotonic() - _last_call_ts[0]
         if elapsed < _MIN_SPACING_S:
             time.sleep(_MIN_SPACING_S - elapsed)
         _last_call_ts[0] = time.monotonic()
+    return _BUDGET.acquire(tag)
 
 
 # ══════════════════════════════════════════════════════════════════
@@ -423,10 +428,13 @@ def _fetch_candles(instrument_key: str, from_date: date, to_date: date,
 
     last_exc = None
     for attempt in range(1, _MAX_RETRIES + 1):
-        _wait_for_spacing()
+        if not _wait_for_spacing("candle"):
+            logger.info("Upstox request budget full -- candle fetch for %s skipped (not sent)", instrument_key)
+            return pd.DataFrame()
         try:
             resp = requests.get(url, headers=headers, timeout=10)
             if resp.status_code == 429:
+                _BUDGET.note_429("candle")   # global pause: every caller waits, no lockstep retries
                 backoff = _RETRY_BASE_S * (2 ** (attempt - 1)) + random.uniform(0, 0.5)
                 logger.warning("Upstox rate-limited on %s, retrying in %.1fs", instrument_key, backoff)
                 time.sleep(backoff)
@@ -465,10 +473,12 @@ def _fetch_intraday_candles(instrument_key: str, unit: str = "minutes",
 
     last_exc = None
     for attempt in range(1, _MAX_RETRIES + 1):
-        _wait_for_spacing()
+        if not _wait_for_spacing("intraday"):
+            return pd.DataFrame()
         try:
             resp = requests.get(url, headers=headers, timeout=10)
             if resp.status_code == 429:
+                _BUDGET.note_429("intraday")
                 backoff = _RETRY_BASE_S * (2 ** (attempt - 1)) + random.uniform(0, 0.5)
                 logger.warning("Upstox rate-limited on intraday %s, retrying in %.1fs", instrument_key, backoff)
                 time.sleep(backoff)
@@ -922,11 +932,13 @@ def fetch_today_ohlc(symbol: str) -> dict | None:
 
     last_exc = None
     for attempt in range(1, _MAX_RETRIES + 1):
-        _wait_for_spacing()
+        if not _wait_for_spacing("quote"):
+            return None
         try:
             resp = requests.get(f"{BASE_URL}/v2/market-quote/quotes", headers=headers,
                                  params={"instrument_key": instrument_key}, timeout=10)
             if resp.status_code == 429:
+                _BUDGET.note_429("quote")
                 backoff = _RETRY_BASE_S * (2 ** (attempt - 1)) + random.uniform(0, 0.5)
                 logger.warning("Upstox rate-limited on quote for %s, retrying in %.1fs", symbol, backoff)
                 time.sleep(backoff)
@@ -982,7 +994,8 @@ def _fetch_quotes_batch(instrument_keys: list[str]) -> dict:
 
     last_exc = None
     for attempt in range(1, _MAX_RETRIES + 1):
-        _wait_for_spacing()
+        if not _wait_for_spacing("quote_batch"):
+            return {}
         try:
             resp = requests.get(
                 f"{BASE_URL}/v2/market-quote/quotes",
@@ -991,6 +1004,7 @@ def _fetch_quotes_batch(instrument_keys: list[str]) -> dict:
                 timeout=15,
             )
             if resp.status_code == 429:
+                _BUDGET.note_429("quote_batch")
                 backoff = _RETRY_BASE_S * (2 ** (attempt - 1)) + random.uniform(0, 0.5)
                 logger.warning(
                     "Upstox rate-limited on batch quote (%d instruments), retrying in %.1fs",
@@ -1071,12 +1085,17 @@ def fetch_index_quote(index: str = "SENSEX") -> dict | None:
         return None
 
     try:
+        if not _BUDGET.acquire("index_quote"):
+            return None
         resp = requests.get(
             f"{BASE_URL}/v2/market-quote/quotes",
             headers=headers,
             params={"instrument_key": instrument_key},
             timeout=10,
         )
+        if resp.status_code == 429:
+            _BUDGET.note_429("index_quote")
+            return None
         if resp.status_code == 401:
             logger.warning("Upstox 401 on index quote for %s — token expired or invalid", index)
             return None
@@ -1119,12 +1138,17 @@ def fetch_nearest_expiry(index: str = "NIFTY") -> str | None:
         return None
 
     try:
+        if not _BUDGET.acquire("option_contract"):
+            return None
         resp = requests.get(
             f"{BASE_URL}/v2/option/contract",
             headers=headers,
             params={"instrument_key": instrument_key},
             timeout=10,
         )
+        if resp.status_code == 429:
+            _BUDGET.note_429("option_contract")
+            return None
         if resp.status_code == 401:
             logger.warning("Upstox 401 on option-contract for %s — token expired or invalid", index)
             return None
@@ -1207,6 +1231,9 @@ def _get_option_chain_with_retry(instrument_key: str, expiry: str) -> Optional[l
         # pacing is still the right conservative default for those).
         if attempt == 1:
             acquire_option_chain_slot()
+            if not _BUDGET.acquire("option_chain"):
+                logger.info("Upstox request budget full -- option chain %s skipped (not sent)", instrument_key)
+                return None
         t0 = time.monotonic()
         try:
             resp = requests.get(
@@ -1218,6 +1245,7 @@ def _get_option_chain_with_retry(instrument_key: str, expiry: str) -> Optional[l
             record_request(time.monotonic() - t0)
             if resp.status_code == 429:
                 record_rate_limited()
+                _BUDGET.note_429("option_chain")
                 backoff = _RETRY_BASE_S * (2 ** (attempt - 1)) + random.uniform(0, 0.5)
                 logger.warning("Upstox rate-limited on option-chain %s, retrying in %.1fs", instrument_key, backoff)
                 time.sleep(backoff)
@@ -1365,12 +1393,17 @@ def fetch_next_expiry(index: str = "NIFTY") -> str | None:
         return None
 
     try:
+        if not _BUDGET.acquire("option_contract"):
+            return None
         resp = requests.get(
             f"{BASE_URL}/v2/option/contract",
             headers=headers,
             params={"instrument_key": instrument_key},
             timeout=10,
         )
+        if resp.status_code == 429:
+            _BUDGET.note_429("option_contract")
+            return None
         if resp.status_code == 401:
             logger.warning("Upstox 401 on option-contract for %s — token expired or invalid", index)
             return None
@@ -2270,7 +2303,21 @@ _FUTURES_LOOKBACK_DAYS = 45   # calendar days. NOT a `period` string like
                                # returns at most its own ~20-25 trading days).
 
 
-@st.cache_data(ttl=1800, max_entries=40, show_spinner=False)
+class _NoFuturesCandles(Exception):
+    """Raised inside the cached fetch so st.cache_data does not store an empty result."""
+
+
+# [2026-12-14] was max_entries=40 for a 157-symbol F&O universe, so ~117 symbols were evicted and
+# re-requested every 5-minute scan (the 30-minute TTL was meant to make that one pass in six). Failed
+# fetches (empty frame) were also cached for 30 minutes; they are not any more.
+@st.cache_data(ttl=1800, max_entries=400, show_spinner=False)
+def _fetch_futures_ohlcv_cached(symbol: str, interval: str = "1d") -> pd.DataFrame:
+    df = _fetch_futures_ohlcv_uncached(symbol, interval)
+    if df is None or df.empty:
+        raise _NoFuturesCandles(symbol)
+    return df
+
+
 def fetch_futures_ohlcv_upstox(symbol: str, interval: str = "1d") -> pd.DataFrame:
     """Daily candle history for `symbol`'s current nearest-expiry futures
     contract (FUTSTK for a stock, FUTIDX for "NIFTY"/"BANKNIFTY"/
@@ -2301,7 +2348,13 @@ def fetch_futures_ohlcv_upstox(symbol: str, interval: str = "1d") -> pd.DataFram
     """
     if interval != "1d":
         raise NotImplementedError("fetch_futures_ohlcv_upstox currently only supports interval='1d'")
+    try:
+        return _fetch_futures_ohlcv_cached(symbol, interval)
+    except _NoFuturesCandles:
+        return pd.DataFrame()
 
+
+def _fetch_futures_ohlcv_uncached(symbol: str, interval: str = "1d") -> pd.DataFrame:
     instrument_key = resolve_futures_instrument_key(symbol)
     if instrument_key is None:
         logger.warning("[fetch_futures_ohlcv_upstox] could not resolve a futures instrument_key "

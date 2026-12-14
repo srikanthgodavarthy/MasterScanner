@@ -258,6 +258,9 @@ class DoreOptionsSettings:
     # offsets most of the vega and theta a naked long carries into an IV drop. Rejected as before when no
     # sensible spread exists (target not beyond the long strike, legs unpriced, debit <= 0, or R:R below
     # high_iv_spread_min_rr). Spread plans are shown, never auto-entered: lifecycle tracking is single-leg.
+    # [2026-12-14] The 60s live refresh quotes only plans that are tracked or could be (high-conviction
+    # stocks); False restores quoting every Stage-1 plan. See dore_live_state._needs_live_quote().
+    live_refresh_tradeable_only: bool = True
     route_high_iv_to_spread: bool = True
     high_iv_spread_min_rr: float = 1.0
 
