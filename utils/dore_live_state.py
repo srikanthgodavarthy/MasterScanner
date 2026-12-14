@@ -249,6 +249,10 @@ def _live_quote_for_plan(plan: dict, quote: Optional[dict], spot: Optional[float
         "volume": None,
         "iv": None,
         "probability_of_profit": pop,
+        # [2026-12-14] The contract's own Greeks from the (<=60s cached) chain that
+        # fetch_open_plan_option_quotes already loaded to resolve it -- no extra call. Read by
+        # utils.dore_options_persistence._apply_live_greeks(); None when the chain had none.
+        "live_greeks": (quote or {}).get("greeks"),
         "entry_trigger_status": _entry_trigger_status(current_premium, entry_zone),
         # T2 is the only exit that books profit (T1 just moves the stop to breakeven).
         "current_risk_reward": _current_risk_reward(current_premium, plan.get("stop_loss"),

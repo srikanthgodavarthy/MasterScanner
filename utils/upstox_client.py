@@ -1877,6 +1877,16 @@ def resolve_option_contract_instrument_key(symbol: str, leg: str, strike: float,
     Returns None (fail-soft) if `leg` isn't CE/PE, the underlying/chain
     can't be resolved, or no row matches `strike` for this expiry.
     """
+    leg_row = resolve_option_contract_leg(symbol, leg, strike, expiry)
+    return (leg_row or {}).get("instrument_key") or None
+
+
+def resolve_option_contract_leg(symbol: str, leg: str, strike: float, expiry: str) -> Optional[dict]:
+    """The chain's own dict for the exact contract: {"instrument_key",
+    "option_greeks", "market_data", ..., "_underlying_spot"}. Same 60s-cached
+    chain lookup resolve_option_contract_instrument_key() always used (that
+    function now delegates here), so reading Greeks off it costs no extra
+    network call. None when the leg/underlying/strike can't be resolved."""
     chain_key = _LEG_TO_CHAIN_KEY.get(str(leg).upper())
     if chain_key is None:
         return None
@@ -1896,7 +1906,12 @@ def resolve_option_contract_instrument_key(symbol: str, leg: str, strike: float,
     )
     if row is None:
         return None
-    return ((row.get(chain_key) or {}).get("instrument_key")) or None
+    leg_dict = row.get(chain_key)
+    if not leg_dict:
+        return None
+    out = dict(leg_dict)
+    out["_underlying_spot"] = row.get("underlying_spot_price")
+    return out
 
 
 @st.cache_data(ttl=30, max_entries=8, show_spinner=False)
@@ -1942,10 +1957,22 @@ def fetch_open_plan_option_quotes(plan_keys: tuple) -> dict:
         return {}
 
     ikey_to_plan_key = {}
+    greeks_by_plan_key = {}
     for symbol, leg, strike, expiry in plan_keys:
-        ikey = resolve_option_contract_instrument_key(symbol, leg, strike, expiry)
+        leg_row = resolve_option_contract_leg(symbol, leg, strike, expiry)
+        ikey = (leg_row or {}).get("instrument_key")
         if ikey:
             ikey_to_plan_key[ikey] = (symbol, leg, strike, expiry)
+            g = (leg_row.get("option_greeks") or {})
+            # Raw feed values, untouched. They come from the 60s-cached chain,
+            # so they can lag the fresh LTP below by up to a minute. Units
+            # (vega per IV point, theta per calendar day) are NOT verified
+            # here -- scripts/verify_upstox_greeks_units.py is the check.
+            greeks_by_plan_key[(symbol, leg, strike, expiry)] = {
+                k: (float(g[k]) if isinstance(g.get(k), (int, float)) and not isinstance(g.get(k), bool) else None)
+                for k in ("delta", "gamma", "theta", "vega", "iv")
+            }
+            greeks_by_plan_key[(symbol, leg, strike, expiry)]["chain_spot"] = leg_row.get("_underlying_spot")
     if not ikey_to_plan_key:
         return {}
 
@@ -1974,6 +2001,7 @@ def fetch_open_plan_option_quotes(plan_keys: tuple) -> dict:
         result[plan_key] = {
             "ltp": float(ltp),
             "prev_close": prev_close,
+            "greeks": greeks_by_plan_key.get(plan_key),
         }
     return result
 

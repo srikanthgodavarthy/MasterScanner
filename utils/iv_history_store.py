@@ -64,7 +64,7 @@ from __future__ import annotations
 import logging
 import threading
 from concurrent.futures import ThreadPoolExecutor
-from datetime import date
+from datetime import date, datetime, time as _dtime
 from typing import Optional
 
 logger = logging.getLogger(__name__)
@@ -72,8 +72,35 @@ logger = logging.getLogger(__name__)
 _MIN_HISTORY_DAYS = 20   # below this, rank/percentile would be noise —
                           # see module docstring's "too little history" note
 
-_today_iv: dict = {}   # {symbol: {"ce_iv": float|None, "pe_iv": float|None}}
+# {symbol: {"ce_iv": float|None, "pe_iv": float|None, "trade_date": date}}
+# [2026-12-14 rollover fix] Each reading carries the IST trading date it was
+# observed on. Before this, the buffer was never cleared across days and
+# flush_to_supabase() stamped EVERY buffered row with the flush-time date
+# (server-local date.today(), i.e. UTC on Streamlit Cloud). A symbol DORE did
+# not look at today therefore had yesterday's last IV re-written as today's
+# row (and again on weekends/holidays), and any flush between 05:30 IST and
+# the first live read of the day did the same for every symbol. That produced
+# duplicated, carried-forward "observations" in dore_iv_history.
+_today_iv: dict = {}
 _LOCK = threading.Lock()
+
+# A reading is only a genuine intraday observation inside the cash/F&O
+# session on a trading day. Pre-open and post-close chains return stale
+# last-traded IV, which must not be filed under that day.
+_SESSION_OPEN = _dtime(9, 15)
+_SESSION_CLOSE = _dtime(15, 30)
+
+
+def _ist_now() -> datetime:
+    from utils.time_utils import now_ist
+    return now_ist()
+
+
+def _is_recordable_session(now: Optional[datetime] = None) -> bool:
+    """True on an NSE trading day between 09:15 and 15:30 IST."""
+    from utils.nse_calendar import is_trading_day
+    now = now or _ist_now()
+    return is_trading_day(now.date()) and _SESSION_OPEN <= now.time() <= _SESSION_CLOSE
 
 # Same one-worker rationale as utils.oi_snapshot_store's own executor —
 # this is a fire-and-forget background flush, never awaited by the
@@ -94,10 +121,14 @@ def record_iv(symbol: str, ce_iv: Optional[float], pe_iv: Optional[float]) -> No
     a blank one, and never write an all-None row."""
     if ce_iv is None and pe_iv is None:
         return
+    now = _ist_now()
+    if not _is_recordable_session(now):
+        return
     with _LOCK:
         _today_iv[symbol] = {
             "ce_iv": float(ce_iv) if ce_iv is not None else None,
             "pe_iv": float(pe_iv) if pe_iv is not None else None,
+            "trade_date": now.date(),
         }
 
 
@@ -156,13 +187,17 @@ def flush_to_supabase() -> None:
     module docstring. Fire-and-forget on a background thread; a failed
     flush is logged and skipped, never allowed to block or fail the
     scan cycle that triggered it."""
+    today = _ist_now().date()
     with _LOCK:
+        # Drop anything observed on an earlier day: it was either flushed
+        # already or is stale, and must never be re-filed under today.
+        for _sym in [k for k, v in _today_iv.items() if v.get("trade_date") != today]:
+            del _today_iv[_sym]
         snapshot = {k: dict(v) for k, v in _today_iv.items()}
     if not snapshot:
         return
 
     def _flush():
-        today_str = date.today().isoformat()
         try:
             from utils.supabase_client import save_iv_history_snapshot
             rows = []
@@ -173,7 +208,7 @@ def flush_to_supabase() -> None:
                     else ce_iv if ce_iv is not None else pe_iv
                 )
                 rows.append({
-                    "symbol": symbol, "trade_date": today_str,
+                    "symbol": symbol, "trade_date": legs["trade_date"].isoformat(),
                     "atm_iv": atm_iv, "ce_iv": ce_iv, "pe_iv": pe_iv,
                 })
             save_iv_history_snapshot(rows)

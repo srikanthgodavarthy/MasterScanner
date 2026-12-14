@@ -1173,8 +1173,19 @@ _DORE_SHADOW_OPTIONAL_COLUMNS = (
     "mint_premium", "mint_sl", "mint_t1", "mint_t2", "pre_entry_hi", "pre_entry_lo",
     "shadow_sl_at", "shadow_t1_at", "shadow_t2_at",
 )
+# [2026-12-14] Fifth group: gate inputs frozen at mint, plus entry-time and live position Greeks,
+# added by DORE_OPTIONS_PLANS_LIVE_GREEKS_MIGRATION_SQL. Its own group so a database without it
+# keeps persisting everything else.
+_DORE_LIVE_GREEKS_OPTIONAL_COLUMNS = (
+    "greeks_delta_at_mint", "greeks_vega_at_mint", "greeks_iv_at_mint",
+    "greeks_be_sigma_at_mint", "greeks_t1_sigma_req_at_mint",
+    "delta_at_entry", "gamma_at_entry", "theta_at_entry", "vega_at_entry", "iv_at_entry",
+    "greeks_entry_at", "greeks_entry_check",
+    "live_delta", "live_gamma", "live_theta", "live_vega", "live_iv", "live_greeks_at",
+)
 _DORE_OPTIONAL_COLUMN_GROUPS = (_DORE_OPTIONAL_COLUMNS, _DORE_GREEKS_OPTIONAL_COLUMNS,
-                                _DORE_EXPECTED_PRICE_OPTIONAL_COLUMNS, _DORE_SHADOW_OPTIONAL_COLUMNS)
+                                _DORE_EXPECTED_PRICE_OPTIONAL_COLUMNS, _DORE_SHADOW_OPTIONAL_COLUMNS,
+                                _DORE_LIVE_GREEKS_OPTIONAL_COLUMNS)
 
 
 def upsert_dore_options_plans_batch(plans: list[dict]) -> bool:
@@ -1219,7 +1230,8 @@ def upsert_dore_options_plans_batch(plans: list[dict]) -> bool:
                                "DORE_OPTIONS_PLANS_GAMMA_BLAST_MIGRATION_SQL / "
                                "DORE_OPTIONS_PLANS_GREEKS_MIGRATION_SQL / "
                                "DORE_OPTIONS_PLANS_EXPECTED_PRICE_MIGRATION_SQL / "
-                               "DORE_OPTIONS_PLANS_SHADOW_MIGRATION_SQL; retrying without them",
+                               "DORE_OPTIONS_PLANS_SHADOW_MIGRATION_SQL / "
+                               "DORE_OPTIONS_PLANS_LIVE_GREEKS_MIGRATION_SQL; retrying without them",
                                [c for c in g if c in str(last_exc)] or list(g))
             try:
                 _write([{k: v for k, v in r.items() if k not in dropped} for r in clean])
@@ -1344,6 +1356,24 @@ def _dore_options_plan_from_row(row: dict) -> "object":
         shadow_sl_at                    = str(row.get("shadow_sl_at") or ""),
         shadow_t1_at                    = str(row.get("shadow_t1_at") or ""),
         shadow_t2_at                    = str(row.get("shadow_t2_at") or ""),
+        greeks_delta_at_mint            = row.get("greeks_delta_at_mint"),
+        greeks_vega_at_mint             = row.get("greeks_vega_at_mint"),
+        greeks_iv_at_mint               = row.get("greeks_iv_at_mint"),
+        greeks_be_sigma_at_mint         = row.get("greeks_be_sigma_at_mint"),
+        greeks_t1_sigma_req_at_mint     = row.get("greeks_t1_sigma_req_at_mint"),
+        delta_at_entry                  = row.get("delta_at_entry"),
+        gamma_at_entry                  = row.get("gamma_at_entry"),
+        theta_at_entry                  = row.get("theta_at_entry"),
+        vega_at_entry                   = row.get("vega_at_entry"),
+        iv_at_entry                     = row.get("iv_at_entry"),
+        greeks_entry_at                 = str(row.get("greeks_entry_at") or ""),
+        greeks_entry_check              = str(row.get("greeks_entry_check") or ""),
+        live_delta                      = row.get("live_delta"),
+        live_gamma                      = row.get("live_gamma"),
+        live_theta                      = row.get("live_theta"),
+        live_vega                       = row.get("live_vega"),
+        live_iv                         = row.get("live_iv"),
+        live_greeks_at                  = str(row.get("live_greeks_at") or ""),
     )
 
 
@@ -2032,7 +2062,8 @@ def load_iv_history(symbol: str, lookback_days: int = 252) -> list[dict]:
         return []
     try:
         from datetime import timedelta as _td
-        today = date.today()
+        from utils.nse_calendar import ist_today
+        today = ist_today()   # IST, to match the date the writer files rows under
         cutoff = (today - _td(days=lookback_days)).isoformat()
         return db.fetch_all(
             """SELECT trade_date, atm_iv, ce_iv, pe_iv FROM dore_iv_history
@@ -2637,6 +2668,32 @@ ALTER TABLE dore_options_plans ADD COLUMN IF NOT EXISTS pre_entry_lo numeric(12,
 ALTER TABLE dore_options_plans ADD COLUMN IF NOT EXISTS shadow_sl_at text NOT NULL DEFAULT '';
 ALTER TABLE dore_options_plans ADD COLUMN IF NOT EXISTS shadow_t1_at text NOT NULL DEFAULT '';
 ALTER TABLE dore_options_plans ADD COLUMN IF NOT EXISTS shadow_t2_at text NOT NULL DEFAULT '';
+"""
+
+# [2026-12-14, SG request] Greeks gate inputs frozen at mint (so closed trades can be matched to
+# them without dore_technical_plans_snapshots, which keeps only its latest 500 rows), plus the
+# contract's Greeks at the ACTIVE transition and refreshed live while ACTIVE. Additive and
+# idempotent; the app drops this group (see _DORE_LIVE_GREEKS_OPTIONAL_COLUMNS) until it is run,
+# so the code can be deployed first. Plans minted before it is run simply have NULLs.
+DORE_OPTIONS_PLANS_LIVE_GREEKS_MIGRATION_SQL = """
+ALTER TABLE dore_options_plans ADD COLUMN IF NOT EXISTS greeks_delta_at_mint numeric(8,4);
+ALTER TABLE dore_options_plans ADD COLUMN IF NOT EXISTS greeks_vega_at_mint numeric(12,4);
+ALTER TABLE dore_options_plans ADD COLUMN IF NOT EXISTS greeks_iv_at_mint numeric(8,2);
+ALTER TABLE dore_options_plans ADD COLUMN IF NOT EXISTS greeks_be_sigma_at_mint numeric(8,2);
+ALTER TABLE dore_options_plans ADD COLUMN IF NOT EXISTS greeks_t1_sigma_req_at_mint numeric(8,2);
+ALTER TABLE dore_options_plans ADD COLUMN IF NOT EXISTS delta_at_entry numeric(8,4);
+ALTER TABLE dore_options_plans ADD COLUMN IF NOT EXISTS gamma_at_entry numeric(12,6);
+ALTER TABLE dore_options_plans ADD COLUMN IF NOT EXISTS theta_at_entry numeric(12,4);
+ALTER TABLE dore_options_plans ADD COLUMN IF NOT EXISTS vega_at_entry numeric(12,4);
+ALTER TABLE dore_options_plans ADD COLUMN IF NOT EXISTS iv_at_entry numeric(8,2);
+ALTER TABLE dore_options_plans ADD COLUMN IF NOT EXISTS greeks_entry_at timestamptz;
+ALTER TABLE dore_options_plans ADD COLUMN IF NOT EXISTS greeks_entry_check text NOT NULL DEFAULT '';
+ALTER TABLE dore_options_plans ADD COLUMN IF NOT EXISTS live_delta numeric(8,4);
+ALTER TABLE dore_options_plans ADD COLUMN IF NOT EXISTS live_gamma numeric(12,6);
+ALTER TABLE dore_options_plans ADD COLUMN IF NOT EXISTS live_theta numeric(12,4);
+ALTER TABLE dore_options_plans ADD COLUMN IF NOT EXISTS live_vega numeric(12,4);
+ALTER TABLE dore_options_plans ADD COLUMN IF NOT EXISTS live_iv numeric(8,2);
+ALTER TABLE dore_options_plans ADD COLUMN IF NOT EXISTS live_greeks_at timestamptz;
 """
 
 # [2026-11-20, SG request] Which pre-mint gates actually bind. One row per DISTINCT

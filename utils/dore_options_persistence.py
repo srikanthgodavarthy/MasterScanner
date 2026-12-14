@@ -596,6 +596,87 @@ def _greeks_at_mint(row) -> dict:
     return out
 
 
+_LIVE_GREEK_KEYS = ("delta", "gamma", "theta", "vega", "iv")
+
+
+def _read_live_greeks(row, direction: str, premium) -> Optional[dict]:
+    """[2026-12-14] The contract's Greeks as the live refresh just read them off the
+    (<=60s cached) option chain -- row["live_greeks"], set by utils.dore_live_state.
+    Returns None when absent, incomplete, or failing the same GreeksQuote sanity check the
+    mint path uses (wrong delta sign, negative gamma/vega, theta > premium ...). A rejected
+    read is never persisted as if it were a fact; "check" carries the reason code instead
+    when the values were present but bad. Raw feed units: not rescaled here."""
+    try:
+        g = row.get("live_greeks") if hasattr(row, "get") else None
+        if not isinstance(g, dict):
+            return None
+        from utils.dore_options_engine import GreeksQuote
+        q = GreeksQuote(**{k: (float(g[k]) if isinstance(g.get(k), (int, float))
+                              and not isinstance(g.get(k), bool) and g[k] == g[k] else None)
+                           for k in _LIVE_GREEK_KEYS})
+        if not q.has_any:
+            return None
+        bad = q.check(direction, _positive_float(premium))
+        return {"check": bad or "", "delta": q.delta, "gamma": q.gamma, "theta": q.theta,
+                "vega": q.vega, "iv": q.iv}
+    except Exception:
+        return None
+
+
+def _apply_live_greeks(locked: "DoreOptionsPlan", row, current_premium, just_activated: bool) -> None:
+    """Refresh live_* Greeks on an ACTIVE plan every cycle, and freeze the *_at_entry set the
+    first time a clean read is available -- at the ACTIVE transition itself when the chain
+    carried Greeks that tick (the normal case: the same cached chain that resolved the
+    contract). If that tick had none, the first later clean read fills it instead and
+    greeks_entry_at records when, so a late capture is distinguishable from
+    entry_triggered_at. Observation only: nothing gates on these. Never raises."""
+    try:
+        g = _read_live_greeks(row, locked.direction, current_premium)
+        if g is None:
+            if just_activated:
+                locked.greeks_entry_check = "no_live_greeks"
+            return
+        now = _now_iso()
+        if not g["check"]:
+            locked.live_delta, locked.live_gamma = g["delta"], g["gamma"]
+            locked.live_theta, locked.live_vega, locked.live_iv = g["theta"], g["vega"], g["iv"]
+            locked.live_greeks_at = now
+        if locked.delta_at_entry is None and (just_activated or not locked.greeks_entry_at):
+            if not g["check"]:
+                locked.delta_at_entry, locked.gamma_at_entry = g["delta"], g["gamma"]
+                locked.theta_at_entry, locked.vega_at_entry, locked.iv_at_entry = g["theta"], g["vega"], g["iv"]
+                locked.greeks_entry_at = now
+                locked.greeks_entry_check = ""
+            elif just_activated:
+                locked.greeks_entry_check = g["check"]
+    except Exception:
+        logger.exception("[dore_options_persistence] live Greeks capture failed (non-fatal)")
+
+
+def _gate_inputs_at_mint(row) -> dict:
+    """[2026-12-14, SG request] The Greeks gate's own inputs (be_sigma, t1_sigma_req) plus
+    delta / vega / iv, frozen on the plan at mint so a closed trade can be matched to them
+    without dore_technical_plans_snapshots, which keeps only its latest 500 rows (under 7
+    sessions). Separate from _greeks_at_mint() because it has its own migration group
+    (DORE_OPTIONS_PLANS_LIVE_GREEKS_MIGRATION_SQL). be_sigma / t1_sigma_req are already None
+    when the theta basis was contradicted (see _THETA_SCALED_KEYS). OBSERVATION ONLY.
+    Never raises; absent/odd input -> all None."""
+    out = {"greeks_delta_at_mint": None, "greeks_vega_at_mint": None, "greeks_iv_at_mint": None,
+           "greeks_be_sigma_at_mint": None, "greeks_t1_sigma_req_at_mint": None}
+    try:
+        g = row.get("greeks") if hasattr(row, "get") else None
+        if isinstance(g, dict) and g.get("ok"):
+            for col, key in (("greeks_delta_at_mint", "delta"), ("greeks_vega_at_mint", "vega"),
+                             ("greeks_iv_at_mint", "iv"), ("greeks_be_sigma_at_mint", "be_sigma"),
+                             ("greeks_t1_sigma_req_at_mint", "t1_sigma_req")):
+                v = g.get(key)
+                if isinstance(v, (int, float)) and not isinstance(v, bool) and v == v:
+                    out[col] = float(v)
+    except Exception:
+        pass
+    return out
+
+
 @dataclass
 class DoreOptionsPlan:
     """One frozen (symbol, direction, strike, expiry) entry — premium-
@@ -873,6 +954,31 @@ class DoreOptionsPlan:
     shadow_sl_at:                       str = ""
     shadow_t1_at:                       str = ""
     shadow_t2_at:                       str = ""
+    # [2026-12-14, SG request] Gate inputs + delta/vega/iv frozen at mint (see _greeks_at_mint).
+    greeks_delta_at_mint:               Optional[float] = None
+    greeks_vega_at_mint:                Optional[float] = None
+    greeks_iv_at_mint:                  Optional[float] = None
+    greeks_be_sigma_at_mint:            Optional[float] = None
+    greeks_t1_sigma_req_at_mint:        Optional[float] = None
+    # [2026-12-14, SG request] LIVE position Greeks, separate from the at-mint values above:
+    # *_at_entry are frozen at the ACTIVE transition (the contract's own Greeks from the chain
+    # the 60s refresh already loads); live_* are overwritten every cycle while ACTIVE and stop
+    # changing at close. Raw feed units -- run scripts/verify_upstox_greeks_units.py before
+    # turning any of these into a rupee figure. greeks_entry_check is "" for a clean capture,
+    # else the reason it was withheld (a GreeksQuote.check code, or "no_live_greeks").
+    delta_at_entry:                     Optional[float] = None
+    gamma_at_entry:                     Optional[float] = None
+    theta_at_entry:                     Optional[float] = None
+    vega_at_entry:                      Optional[float] = None
+    iv_at_entry:                        Optional[float] = None
+    greeks_entry_at:                    str = ""
+    greeks_entry_check:                 str = ""
+    live_delta:                         Optional[float] = None
+    live_gamma:                         Optional[float] = None
+    live_theta:                         Optional[float] = None
+    live_vega:                          Optional[float] = None
+    live_iv:                            Optional[float] = None
+    live_greeks_at:                     str = ""
 
     @property
     def contract_key(self) -> str:
@@ -1007,6 +1113,24 @@ class DoreOptionsPlan:
             "shadow_sl_at":                  self.shadow_sl_at or "",
             "shadow_t1_at":                  self.shadow_t1_at or "",
             "shadow_t2_at":                  self.shadow_t2_at or "",
+            "greeks_delta_at_mint":          self.greeks_delta_at_mint,
+            "greeks_vega_at_mint":           self.greeks_vega_at_mint,
+            "greeks_iv_at_mint":             self.greeks_iv_at_mint,
+            "greeks_be_sigma_at_mint":       self.greeks_be_sigma_at_mint,
+            "greeks_t1_sigma_req_at_mint":   self.greeks_t1_sigma_req_at_mint,
+            "delta_at_entry":                self.delta_at_entry,
+            "gamma_at_entry":                self.gamma_at_entry,
+            "theta_at_entry":                self.theta_at_entry,
+            "vega_at_entry":                 self.vega_at_entry,
+            "iv_at_entry":                   self.iv_at_entry,
+            "greeks_entry_at":               self.greeks_entry_at or None,
+            "greeks_entry_check":            self.greeks_entry_check or "",
+            "live_delta":                    self.live_delta,
+            "live_gamma":                    self.live_gamma,
+            "live_theta":                    self.live_theta,
+            "live_vega":                     self.live_vega,
+            "live_iv":                       self.live_iv,
+            "live_greeks_at":                self.live_greeks_at or None,
         }
 
 
@@ -1821,6 +1945,7 @@ def enrich_trade_plans_with_persistence(
                     iv_percentile_at_mint=row.get("iv_percentile"),
                     **_blast_at_mint(row),
                     **_greeks_at_mint(row),
+                    **_gate_inputs_at_mint(row),
                     direction_source_at_mint=row.get("direction_source") or "",
                     structural_data_source_at_mint=row.get("structural_data_source") or "",
                     futures_confirmation_used_at_mint=bool(row.get("futures_confirmation_used", False)),
@@ -2106,6 +2231,8 @@ def enrich_trade_plans_with_persistence(
                 # MFE/MAE before status flips to CLOSED. See
                 # _update_mfe_mae()'s own docstring.
                 _update_mfe_mae(locked, current_premium)
+                # [2026-12-14] Live position Greeks (entry set frozen once, live set refreshed).
+                _apply_live_greeks(locked, row, current_premium, just_activated)
 
                 # [Structural SMC trade geometry, 2026-08-16, DORE §3]
                 # Distal-line thesis invalidation — an ADDITIONAL,
@@ -2668,6 +2795,15 @@ def active_plan_rows(open_plans: dict) -> list[dict]:
                 "greeks_reliable_at_mint": plan.greeks_reliable_at_mint,
                 "greeks_theta_verified_at_mint": plan.greeks_theta_verified_at_mint,
                 "expected_price_at_mint": plan.expected_price_at_mint,
+                "delta_at_entry": plan.delta_at_entry,
+                "vega_at_entry": plan.vega_at_entry,
+                "iv_at_entry": plan.iv_at_entry,
+                "live_delta": plan.live_delta,
+                "live_gamma": plan.live_gamma,
+                "live_theta": plan.live_theta,
+                "live_vega": plan.live_vega,
+                "live_iv": plan.live_iv,
+                "live_greeks_at": plan.live_greeks_at,
                 "last_seen_at": plan.last_seen_at,
                 "created_date": plan.created_date,
                 "plan_age_days": days_active,
