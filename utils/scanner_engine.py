@@ -646,7 +646,10 @@ _NSE_HEADERS   = {
 # for nothing. Safe to drop: the real post-action symbol will appear in
 # the CSV on its own and doesn't need to be added here.
 # [2026-09-09] DUMMYHEG — HEG Ltd corporate action in progress.
-_EXCLUDED_SYMBOLS = {"DUMMYHEG"}
+# [2026-12-14] BAGMANE — listed by NSE but yfinance has no data for BAGMANE.NS, so every
+# cycle it burned a rate-limit-backed-off yf.download for nothing (and added to the load that
+# triggers YFRateLimitError for real symbols). Remove it from here if yfinance starts serving it.
+_EXCLUDED_SYMBOLS = {"DUMMYHEG", "BAGMANE"}
 
 # [2026-09-30] Liquidity/tradability floor. Avg daily turnover (INR
 # crores) below this over LIQUIDITY_FLOOR_LOOKBACK_BARS bars rejects a
