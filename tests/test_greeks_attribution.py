@@ -188,3 +188,119 @@ def test_snapshot_sql_survives_malformed_payloads_on_real_postgres():
         assert len(rows) == 1 and isinstance(rows[0]["greeks"], dict) and rows[0]["greeks"]["ok"] is True
     finally:
         conn.close()
+
+
+# ── at-mint columns on the plan row (2026-12-14) ─────────────────────────
+from decimal import Decimal
+
+
+def _closed_plan(pid="p1", created="2026-12-15T04:00:00Z", **kw):
+    base = {"plan_id": pid, "symbol": "AAA", "direction": "CE", "strike": Decimal("100.0"),
+            "expiry": "2026-12-31", "created_at": created, "created_date": "2026-12-15",
+            "confidence_at_entry": Decimal("78"), "entry_locked": Decimal("10.0"),
+            "mfe_premium": Decimal("12.0"), "mae_premium": Decimal("7.0"), "last_premium": Decimal("8.0"),
+            "closed_reason_code": "STOP_LOSS", "closed_reason": "Stop-loss hit", "t1_hit_at": None,
+            "mint_premium": Decimal("10.0"),
+            "greeks_delta_at_mint": Decimal("0.4500"), "greeks_vega_at_mint": Decimal("1.9"),
+            "greeks_iv_at_mint": Decimal("24.0"), "greeks_be_sigma_at_mint": Decimal("0.62"),
+            "greeks_t1_sigma_req_at_mint": Decimal("1.40"), "greeks_theta_at_mint": Decimal("-0.5"),
+            "greeks_fav_pct_at_mint": Decimal("30.0"), "greeks_reliable_at_mint": True,
+            "gamma_blast_score_at_mint": Decimal("55")}
+    base.update(kw)
+    return base
+
+
+def test_plan_row_builds_a_greeks_row_with_gate_inputs_and_derived_ratios():
+    r = ga.greeks_row_from_plan_row(_closed_plan())
+    assert r["src"] == "plan" and r["strike"] == 100.0
+    assert (r["g_be_sigma"], r["g_t1_sigma_req"], r["g_delta"]) == (0.62, 1.4, 0.45)
+    assert r["g_theta_pct_day"] == 5.0 and r["g_vega_pct_pt"] == 19.0     # from theta/vega and mint_premium
+    assert r["g_reliable"] is True and r["g_blast_score"] == 55.0 and r["dte"] == 16
+
+
+def test_plan_without_at_mint_greeks_is_left_for_the_snapshot_path():
+    legacy = _closed_plan("old", **{c: None for c in ga._AT_MINT_COLS.values()})
+    nan = _closed_plan("nan", **{c: float("nan") for c in ga._AT_MINT_COLS.values()})
+    rows, lacking = ga.split_plans_by_at_mint([_closed_plan(), legacy, nan])
+    assert len(rows) == 1 and [p["plan_id"] for p in lacking] == ["old", "nan"]
+
+
+def test_plan_sourced_rows_match_their_own_plan_and_feed_the_gate_sweep():
+    plans = [_closed_plan(f"p{i}", created=f"2026-12-{10+i:02d}T04:00:00Z",
+                          greeks_be_sigma_at_mint=Decimal(str(0.3 + i * 0.1)),
+                          last_premium=Decimal("8.0") if i % 2 else Decimal("14.0"))
+             for i in range(8)]
+    rows, lacking = ga.split_plans_by_at_mint(plans)
+    assert not lacking
+    m = ga.match_closed_plans(pd.DataFrame(rows), pd.DataFrame(plans))
+    assert len(m) == 8 and set(m["src"]) == {"plan"}
+    assert m["be_sigma"].between(0.3, 1.0).all()
+    sw = ga.rule_sweep(m, "be_sigma", (0.6,), min_n=5, min_excluded=2)
+    assert sw.loc[0, "n_excluded"] > 0 and sw.loc[0, "status"] == "ok"
+    assert "Greeks source: plan at-mint columns 8 | snapshot table 0" in ga.format_report(m, 5)
+
+
+def test_same_contract_minted_twice_each_plan_keeps_its_own_values():
+    a = _closed_plan("a", created="2026-12-11T04:00:00Z", greeks_be_sigma_at_mint=Decimal("0.40"))
+    b = _closed_plan("b", created="2026-12-12T04:00:00Z", greeks_be_sigma_at_mint=Decimal("1.20"))
+    rows, _ = ga.split_plans_by_at_mint([a, b])
+    m = ga.match_closed_plans(pd.DataFrame(rows), pd.DataFrame([a, b])).set_index("plan_id")
+    assert m.loc["a", "be_sigma"] == 0.4 and m.loc["b", "be_sigma"] == 1.2
+
+
+def test_load_and_report_on_real_postgres_prefers_plan_columns_and_can_skip_snapshots():
+    import os, shutil, subprocess, tempfile, pytest
+    bindirs = sorted(__import__("glob").glob("/usr/lib/postgresql/*/bin"))
+    if not bindirs or os.geteuid() != 0 or not shutil.which("su"):
+        pytest.skip("needs a local postgres binary and root to run it")
+    bd, d = bindirs[-1], tempfile.mkdtemp()
+    subprocess.run(["chown", "postgres", d], check=True)
+    run = lambda c: subprocess.run(["su", "postgres", "-c", c], capture_output=True, text=True)
+    if run(f"{bd}/initdb -D {d} -A trust").returncode != 0:
+        pytest.skip("initdb failed")
+    run(f"{bd}/pg_ctl -D {d} -o '-p 5547 -k /tmp' -l {d}/log start -w")
+    try:
+        import psycopg2
+        run("psql -h /tmp -p 5547 -c 'create database t' postgres")
+        os.environ["NEON_DATABASE_URL"] = "postgresql://postgres@/t?host=/tmp&port=5547"
+        from utils import db
+        db._POOL = None
+        db.execute("""CREATE TABLE dore_options_plans (plan_id text primary key, symbol text, direction text,
+            strike numeric, expiry date, created_at timestamptz, created_date text, status text,
+            confidence_at_entry numeric, entry_locked numeric, mfe_premium numeric, mae_premium numeric,
+            last_premium numeric, target1_locked numeric, target2_locked numeric, closed_reason_code text,
+            closed_reason text, t1_hit_at timestamptz, mint_premium numeric, greeks_delta_at_mint numeric(8,4),
+            greeks_vega_at_mint numeric(12,4), greeks_iv_at_mint numeric(8,2), greeks_be_sigma_at_mint numeric(8,2),
+            greeks_t1_sigma_req_at_mint numeric(8,2), greeks_theta_at_mint numeric, greeks_gamma_at_mint numeric,
+            greeks_fav_pct_at_mint numeric, greeks_reliable_at_mint boolean, gamma_blast_score_at_mint numeric,
+            gamma_blast_level_at_mint text)""")
+        db.execute("""CREATE TABLE dore_technical_plans_snapshots (created_at timestamptz, payload jsonb)""")
+        for i in range(2):
+            db.execute("""INSERT INTO dore_options_plans (plan_id,symbol,direction,strike,expiry,created_at,
+                created_date,status,confidence_at_entry,entry_locked,mfe_premium,mae_premium,last_premium,
+                closed_reason_code,closed_reason,mint_premium,greeks_delta_at_mint,greeks_be_sigma_at_mint,
+                greeks_t1_sigma_req_at_mint,greeks_theta_at_mint) VALUES (%s,'AAA','CE',100,'2026-12-31',
+                '2026-12-1%s 04:00+00','2026-12-1%s','CLOSED',78,10,12,7,8,'STOP_LOSS','Stop-loss hit',10,
+                0.45,%s,1.4,-0.5)""", (f"n{i}", i, i, 0.5 + i))
+        # one legacy plan (no at-mint Greeks) that a snapshot can still serve
+        db.execute("""INSERT INTO dore_options_plans (plan_id,symbol,direction,strike,expiry,created_at,
+            created_date,status,confidence_at_entry,entry_locked,mfe_premium,mae_premium,last_premium,
+            closed_reason_code,closed_reason) VALUES ('old','BBB','PE',200,'2026-12-31','2026-12-12 04:00+00',
+            '2026-12-12','CLOSED',70,10,11,6,8,'STOP_LOSS','Stop-loss hit')""")
+        db.execute("""INSERT INTO dore_technical_plans_snapshots VALUES ('2026-12-12 04:05+00', %s)""", (
+            __import__("json").dumps({"technical_plans": [{"symbol": "BBB", "direction": "PE",
+                "primary": {"strike": 200}, "expiry": "2026-12-31", "confidence_score": 70, "dte": 19,
+                "greeks": {"ok": True, "delta": -0.4, "be_sigma": 0.9, "t1_sigma_req": 1.1}}]}),))
+        both = ga.load_and_report("2026-12-01", min_n=1)
+        only_plan = ga.load_and_report("2026-12-01", min_n=1, use_snapshots=False)
+        assert "with at-mint Greeks on the plan: 2 | without: 1" in both
+        assert "plan at-mint columns 2 | snapshot table 1" in both
+        assert "plan at-mint columns 2 | snapshot table 0" in only_plan and "snapshot table not used" in only_plan
+    finally:
+        run(f"{bd}/pg_ctl -D {d} stop -m immediate")
+        os.environ.pop("NEON_DATABASE_URL", None)
+        try:
+            from utils import db as _db
+            _db._POOL = None
+        except Exception:
+            pass

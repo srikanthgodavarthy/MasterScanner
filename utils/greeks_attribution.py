@@ -9,20 +9,35 @@ PURPOSE
   pipeline, and it writes nothing to the database.
 
 WHERE THE DATA COMES FROM
-  * Greeks at mint: OptionTradePlan.greeks is part of OptionTradePlan.
-    to_dict(), which the scan already stores inside
-    dore_technical_plans_snapshots.payload->'technical_plans' (JSONB, no
-    schema change). Only plans minted AFTER the Greeks Phase 1 deploy carry
-    it -- older closed plans have nothing to join, so this reports
-    "insufficient" until enough post-deploy plans have closed.
+  * Greeks at mint, from the plan row itself (preferred): the *_at_mint
+    columns on dore_options_plans (greeks_delta/vega/iv/be_sigma/t1_sigma_req
+    _at_mint, plus theta/gamma/fav_pct/reliable and the gamma-blast score).
+    They are copied from the same OptionTradePlan.greeks dict the scan
+    snapshots, at the moment the plan is minted, so they are identical to the
+    snapshot values -- but they live as long as the plan does. Only plans
+    minted after DORE_OPTIONS_PLANS_LIVE_GREEKS_MIGRATION_SQL was run and the
+    2026-12-14 code was deployed carry the gate inputs.
+  * Greeks at mint, from dore_technical_plans_snapshots (fallback, optional):
+    that table keeps only its latest ~500 rows (under 7 sessions), so it can
+    only help for plans minted in the last few days. Used only for closed
+    plans that have no at-mint Greeks of their own, and switched off with
+    --no-snapshots, which is the run to base a gate decision on.
   * Outcomes: dore_options_plans rows with status CLOSED (mfe/mae, T1 hit,
     close reason).
 
-  A closed plan is matched to the snapshot row for the same (symbol,
+  A snapshot-sourced plan is matched to the row for the same (symbol,
   direction, strike, expiry) whose timestamp is nearest the plan's
   created_at, within MATCH_TOLERANCE -- the plan is minted from that
   cycle's plan dict, and the snapshot is written at the end of the same
   cycle, so it can land slightly before or after created_at.
+
+  NOT stored at mint (so n=0 for plan-sourced rows, reported as such):
+  gamma_share, gamma_pct, adv_pct, t2_sigma_req, delta_vs_proxy.
+  theta_pct_day and vega_pct_pt are DERIVED from the stored theta / vega and
+  mint_premium (the scan used the premium of its own cycle, so they can
+  differ from the snapshot value by the premium's move in between).
+  Plan-sourced confidence is confidence_at_entry, which is the confidence at
+  the plan's last refresh before entry, not at the mint scan.
 
 WHAT IT REPORTS, per diagnostic
   n, Spearman vs MFE% and vs MAE%, partial Spearman vs MFE% controlling
@@ -98,7 +113,7 @@ def greeks_rows_from_plans(snap_ts, plans: Iterable[dict]) -> list[dict]:
             "snap_ts": pd.Timestamp(snap_ts),
             "symbol": p.get("symbol"), "direction": p.get("direction"),
             "strike": prim.get("strike"), "expiry": str(p.get("expiry") or ""),
-            "confidence": p.get("confidence_score"), "dte": p.get("dte"),
+            "confidence": p.get("confidence_score"), "dte": p.get("dte"), "src": "snapshot",
         }
         row.update({f"g_{k}": v for k, v in g.items()})
         _gb = p.get("gamma_blast")          # utils/dore_gamma_blast.py read, when present
@@ -107,6 +122,74 @@ def greeks_rows_from_plans(snap_ts, plans: Iterable[dict]) -> list[dict]:
             row["g_blast_level"] = _gb.get("level")
         rows.append(row)
     return rows
+
+
+# at-mint columns -> keys of OptionTradePlan.greeks (so the g_* names are unchanged)
+_AT_MINT_COLS = {
+    "delta": "greeks_delta_at_mint", "vega": "greeks_vega_at_mint", "iv": "greeks_iv_at_mint",
+    "be_sigma": "greeks_be_sigma_at_mint", "t1_sigma_req": "greeks_t1_sigma_req_at_mint",
+    "theta": "greeks_theta_at_mint", "gamma": "greeks_gamma_at_mint", "fav_pct": "greeks_fav_pct_at_mint",
+}
+
+
+def _f(v) -> Optional[float]:
+    """float, or None for None / NaN / non-numeric (psycopg2 hands numeric back as Decimal)."""
+    try:
+        x = float(v)
+    except (TypeError, ValueError):
+        return None
+    return x if math.isfinite(x) else None
+
+
+def greeks_row_from_plan_row(p: dict) -> Optional[dict]:
+    """One Greeks row from a plan's own *_at_mint columns, shaped like the rows
+    greeks_rows_from_plans() builds from snapshots (snap_ts = created_at, so it
+    matches its own plan at zero gap). None when the plan carries no at-mint
+    Greeks (minted before the columns existed, or its Greeks read was not ok --
+    the columns are only written for an ok read)."""
+    g = {k: v for k, col in _AT_MINT_COLS.items() if (v := _f(p.get(col))) is not None}
+    if not g:
+        return None
+    prem = _f(p.get("mint_premium"))
+    if prem and prem > 0:
+        if "theta" in g:
+            g["theta_pct_day"] = round(abs(g["theta"]) / prem * 100.0, 2)
+        if "vega" in g:
+            g["vega_pct_pt"] = round(g["vega"] / prem * 100.0, 2)
+    rel = p.get("greeks_reliable_at_mint")
+    if isinstance(rel, bool):
+        g["reliable"] = rel
+    created = pd.Timestamp(p["created_at"])
+    exp = str(p.get("expiry") or "")[:10]
+    try:
+        dte = (pd.Timestamp(exp) - pd.Timestamp(str(p.get("created_date") or created.date()))).days
+    except Exception:
+        dte = None
+    row = {"snap_ts": created, "symbol": p.get("symbol"), "direction": p.get("direction"),
+           "strike": _f(p.get("strike")), "expiry": exp,
+           "confidence": _f(p.get("confidence_at_entry")), "dte": dte, "src": "plan"}
+    row.update({f"g_{k}": v for k, v in g.items()})
+    bs = _f(p.get("gamma_blast_score_at_mint"))
+    if bs is not None:
+        row["g_blast_score"] = bs
+        row["g_blast_level"] = p.get("gamma_blast_level_at_mint") or None
+    return row
+
+
+def split_plans_by_at_mint(plan_rows: Iterable[dict]) -> tuple[list[dict], list[dict]]:
+    """(Greeks rows built from the plans' own columns, plans that have none and
+    could only be served by the snapshot table)."""
+    rows, lacking = [], []
+    for p in plan_rows:
+        try:
+            r = greeks_row_from_plan_row(p)
+        except Exception:
+            r = None
+        if r is None:
+            lacking.append(p)
+        else:
+            rows.append(r)
+    return rows, lacking
 
 
 def match_closed_plans(greeks_df: pd.DataFrame, plans_df: pd.DataFrame,
@@ -280,6 +363,10 @@ def format_report(df: pd.DataFrame, min_n: int = MIN_N) -> str:
     if df.empty:
         lines.append("  No matches yet: only plans minted after the Greeks Phase 1 deploy carry Greeks.")
         return "\n".join(lines)
+    if "src" in df.columns:
+        _s = df["src"].value_counts()
+        lines.append(f"  Greeks source: plan at-mint columns {int(_s.get('plan', 0))} | "
+                     f"snapshot table {int(_s.get('snapshot', 0))}")
     lines.append(f"  outcomes: SL {df['hit_sl'].mean():.0%} | T1 touched {df['t1_hit'].mean():.0%} | "
                  f"median MFE {df['mfe_pct'].median():.1f}% | median MAE {df['mae_pct'].median():.1f}%")
     table = attribute(df, min_n)
@@ -324,28 +411,36 @@ ORDER BY s.created_at
 """
 
 
-def load_and_report(since: str = "2026-10-01", min_n: int = MIN_N) -> str:
+def load_and_report(since: str = "2026-10-01", min_n: int = MIN_N, use_snapshots: bool = True) -> str:
     from utils import db   # local import: keeps the pure functions free of psycopg2
     plans = db.fetch_all(_PLANS_SQL, (since,))
     if not plans:
         return format_report(pd.DataFrame(), min_n)
-    created = pd.to_datetime([p["created_at"] for p in plans], utc=True)
-    lo, hi = created.min() - MATCH_TOLERANCE, created.max() + MATCH_TOLERANCE
-    symbols = sorted({p["symbol"] for p in plans})
-    snaps = db.fetch_all(_SNAP_SQL, (lo.to_pydatetime(), hi.to_pydatetime(), symbols))
-    rows: list[dict] = []
-    for r in snaps:
-        rows.extend(greeks_rows_from_plans(r["snap_ts"], [{
-            "symbol": r["symbol"], "direction": r["direction"], "primary": {"strike": r["strike"]},
-            "expiry": r["expiry"], "confidence_score": r["confidence"], "dte": r["dte"], "greeks": r["greeks"],
-        }]))
+    rows, lacking = split_plans_by_at_mint(plans)
+    n_snap_rows = 0
+    if use_snapshots and lacking:
+        created = pd.to_datetime([p["created_at"] for p in lacking], utc=True)
+        lo, hi = created.min() - MATCH_TOLERANCE, created.max() + MATCH_TOLERANCE
+        symbols = sorted({p["symbol"] for p in lacking})
+        for r in db.fetch_all(_SNAP_SQL, (lo.to_pydatetime(), hi.to_pydatetime(), symbols)):
+            rows.extend(greeks_rows_from_plans(r["snap_ts"], [{
+                "symbol": r["symbol"], "direction": r["direction"], "primary": {"strike": r["strike"]},
+                "expiry": r["expiry"], "confidence_score": r["confidence"], "dte": r["dte"],
+                "greeks": r["greeks"],
+            }]))
+            n_snap_rows += 1
     matched = match_closed_plans(pd.DataFrame(rows), pd.DataFrame(plans))
-    return format_report(matched, min_n)
+    head = (f"closed plans since {since}: {len(plans)} | with at-mint Greeks on the plan: "
+            f"{len(plans) - len(lacking)} | without: {len(lacking)}"
+            + ("" if use_snapshots else " (snapshot table not used)"))
+    return head + "\n" + format_report(matched, min_n)
 
 
 if __name__ == "__main__":
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--since", default="2026-10-01")
     ap.add_argument("--min-n", type=int, default=MIN_N)
+    ap.add_argument("--no-snapshots", action="store_true",
+                    help="use only the plans' own at-mint columns (the run to base a gate decision on)")
     a = ap.parse_args()
-    print(load_and_report(a.since, a.min_n))
+    print(load_and_report(a.since, a.min_n, use_snapshots=not a.no_snapshots))
