@@ -653,6 +653,16 @@ def _apply_live_greeks(locked: "DoreOptionsPlan", row, current_premium, just_act
         logger.exception("[dore_options_persistence] live Greeks capture failed (non-fatal)")
 
 
+def _zone_pcr_from_row(row) -> Optional[float]:
+    """Strike-level PCR (strike_oi_context()["zone_pcr"]) from the plan row, or None. Never raises."""
+    try:
+        so = row.get("strike_oi") if hasattr(row, "get") else None
+        v = so.get("zone_pcr") if isinstance(so, dict) else None
+        return float(v) if isinstance(v, (int, float)) and not isinstance(v, bool) and v == v and v >= 0 else None
+    except Exception:
+        return None
+
+
 def _gate_inputs_at_mint(row) -> dict:
     """[2026-12-14, SG request] The Greeks gate's own inputs (be_sigma, t1_sigma_req) plus
     delta / vega / iv, frozen on the plan at mint so a closed trade can be matched to them
@@ -921,6 +931,12 @@ class DoreOptionsPlan:
     # conflict" text; this is the raw ratio the "Strike PCR" table
     # column reads.
     pcr_at_mint:                        Optional[float] = None
+    # [2026-12-14, SG request] STRIKE-level PCR frozen at mint: put OI / call OI summed over the
+    # primary strike +/- strike_zone_halfwidth strikes (strike_oi_context()["zone_pcr"]). This is
+    # what the table's "Strike PCR" column now shows. DISPLAY / MEASUREMENT ONLY -- it is not
+    # scored (OTM calls sit in call-heavy OI, so the raw level is structurally low for every CE);
+    # the scored PCR is still the chain-wide pcr_at_mint above. None for plans minted before this.
+    zone_pcr_at_mint:                   Optional[float] = None
     # [2026-10-28, SG request] Frozen at mint, observation-only -- see
     # _greeks_at_mint(). expected_move_* is the underlying's 1-SD move
     # (rupees, and % of spot at mint); greeks_* is the primary strike's
@@ -1097,6 +1113,7 @@ class DoreOptionsPlan:
             "expected_move_source_at_mint":  self.expected_move_source_at_mint or "ATR",
             "pcr_conflict_note_at_mint":     self.pcr_conflict_note_at_mint or "",
             "pcr_at_mint":                   self.pcr_at_mint,
+            "zone_pcr_at_mint":              self.zone_pcr_at_mint,
             "expected_move_at_mint":         self.expected_move_at_mint,
             "expected_move_pct_at_mint":     self.expected_move_pct_at_mint,
             "greeks_theta_at_mint":          self.greeks_theta_at_mint,
@@ -1964,6 +1981,7 @@ def enrich_trade_plans_with_persistence(
                         (r for r in (row.get("reasons") or []) if "CONFLICTS" in str(r)), ""
                     ),
                     pcr_at_mint=row.get("pcr"),
+                    zone_pcr_at_mint=_zone_pcr_from_row(row),
                     **_mint_shadow_fields(p, row, current_premium),
                 )
                 just_minted = True
@@ -2788,6 +2806,7 @@ def active_plan_rows(open_plans: dict) -> list[dict]:
                 "gamma_blast_score_at_mint": plan.gamma_blast_score_at_mint,
                 "gamma_blast_risk_at_mint": plan.gamma_blast_risk_at_mint,
                 "pcr_at_mint": plan.pcr_at_mint,
+                "zone_pcr_at_mint": plan.zone_pcr_at_mint,
                 "expected_move_at_mint": plan.expected_move_at_mint,
                 "expected_move_pct_at_mint": plan.expected_move_pct_at_mint,
                 "greeks_theta_at_mint": plan.greeks_theta_at_mint,

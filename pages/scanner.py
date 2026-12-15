@@ -4922,16 +4922,17 @@ def _dore_options_active_plans_table_html(df: pd.DataFrame) -> str:
         return f"{float(iv):.1f}%"
 
     def _fmt_pcr(row):
-        pcr = row.get("pcr_at_mint")
+        # [2026-12-14, SG request] STRIKE-level PCR only: put OI / call OI over the plan's strike
+        # +/- 2 strikes, frozen at mint (zone_pcr_at_mint). Plans minted before that column
+        # existed show a dash -- the chain-wide PCR is deliberately NOT substituted, so the column
+        # never mixes two different measures. No bullish/bearish colour: the 1.10 / 0.85 bars are
+        # chain-wide thresholds, and a raw PCR around an OTM call strike reads low for nearly
+        # every CE, so colouring it would imply a signal it does not carry.
+        pcr = row.get("zone_pcr_at_mint")
         if pcr in (None, "") or pd.isna(pcr):
             return '<span style="color:var(--muted)">—</span>'
-        pcr = float(pcr)
-        # Same bullish/bearish read hard_reject()/direction() use —
-        # put-writing (PCR high) reads bullish, call-writing (PCR low)
-        # reads bearish; shown here purely as a quick visual cue, not a
-        # re-scoring of anything.
-        color = "#3fb950" if pcr >= 1.10 else "#f85149" if pcr <= 0.85 else "var(--text)"
-        return f'<span style="color:{color};">{pcr:.2f}</span>'
+        return (f'<span style="cursor:help;" title="Put OI / call OI summed over the strike ±2 strikes, '
+                f'frozen at mint (not scored)">{float(pcr):.2f}</span>')
 
     def _fmt_entry_locked(row):
         # Locked entry premium with the IST time the trade was entered

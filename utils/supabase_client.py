@@ -1183,9 +1183,12 @@ _DORE_LIVE_GREEKS_OPTIONAL_COLUMNS = (
     "greeks_entry_at", "greeks_entry_check",
     "live_delta", "live_gamma", "live_theta", "live_vega", "live_iv", "live_greeks_at",
 )
+# [2026-12-14] Sixth group: the strike-level PCR frozen at mint (its own group so it can be
+# migrated independently of the Greeks columns above).
+_DORE_ZONE_PCR_OPTIONAL_COLUMNS = ("zone_pcr_at_mint",)
 _DORE_OPTIONAL_COLUMN_GROUPS = (_DORE_OPTIONAL_COLUMNS, _DORE_GREEKS_OPTIONAL_COLUMNS,
                                 _DORE_EXPECTED_PRICE_OPTIONAL_COLUMNS, _DORE_SHADOW_OPTIONAL_COLUMNS,
-                                _DORE_LIVE_GREEKS_OPTIONAL_COLUMNS)
+                                _DORE_LIVE_GREEKS_OPTIONAL_COLUMNS, _DORE_ZONE_PCR_OPTIONAL_COLUMNS)
 
 
 def upsert_dore_options_plans_batch(plans: list[dict]) -> bool:
@@ -1341,6 +1344,7 @@ def _dore_options_plan_from_row(row: dict) -> "object":
         expected_move_source_at_mint    = row.get("expected_move_source_at_mint", "ATR") or "ATR",
         pcr_conflict_note_at_mint       = row.get("pcr_conflict_note_at_mint", "") or "",
         pcr_at_mint                     = row.get("pcr_at_mint"),
+        zone_pcr_at_mint                = row.get("zone_pcr_at_mint"),
         expected_move_at_mint           = row.get("expected_move_at_mint"),
         expected_move_pct_at_mint       = row.get("expected_move_pct_at_mint"),
         greeks_theta_at_mint            = row.get("greeks_theta_at_mint"),
@@ -2697,6 +2701,13 @@ ALTER TABLE dore_options_plans ADD COLUMN IF NOT EXISTS live_theta numeric(12,4)
 ALTER TABLE dore_options_plans ADD COLUMN IF NOT EXISTS live_vega numeric(12,4);
 ALTER TABLE dore_options_plans ADD COLUMN IF NOT EXISTS live_iv numeric(8,2);
 ALTER TABLE dore_options_plans ADD COLUMN IF NOT EXISTS live_greeks_at timestamptz;
+"""
+
+# [2026-12-14, SG request] Strike-level PCR (put OI / call OI over the strike +/- 2 strikes) frozen
+# at mint; shown in the Active Plans "Strike PCR" column. Additive and idempotent; the app drops
+# the column from writes until this is run, so the code can deploy first.
+DORE_OPTIONS_PLANS_ZONE_PCR_MIGRATION_SQL = """
+ALTER TABLE dore_options_plans ADD COLUMN IF NOT EXISTS zone_pcr_at_mint numeric(8,2);
 """
 
 # [2026-11-20, SG request] Which pre-mint gates actually bind. One row per DISTINCT
