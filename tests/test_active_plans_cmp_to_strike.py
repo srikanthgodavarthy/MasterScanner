@@ -30,13 +30,21 @@ def _cells(html):
 
 def test_headers_and_order():
     h = _html([_plan("BIOCON", "CE", 445)], {})
-    heads = re.findall(r"<th[^>]*>(.*?)</th>", h)
-    assert heads[2:5] == ["Strike", "CMP", "To Strike"]
+    heads = re.findall(r"<th(?:\s[^>]*)?>(.*?)</th>", h)
+    assert heads[:5] == ["Symbol", "CMP", "Expected Stock Move", "Strike", "To Strike"]
+    assert "Direction" not in heads
+
+
+def test_strike_cell_carries_the_direction():
+    c = _cells(_html([_plan("BIOCON", "CE", 445), _plan("INFY", "PE", 1500)], {}))
+    n = len(c) // 2
+    assert ">445</a>" in c[3] and ">CE</span>" in c[3] and "#3fb950" in c[3]
+    assert ">1500</a>" in c[n + 3] and ">PE</span>" in c[n + 3] and "#f85149" in c[n + 3]
 
 
 def _cmp_and_dist(rows, quotes):
     c = _cells(_html(rows, quotes))
-    return c[3], c[4]          # CMP cell, To Strike cell
+    return c[1], c[4]          # CMP cell, To Strike cell
 
 
 def test_cmp_shows_price_and_signed_day_change():

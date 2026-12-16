@@ -5066,13 +5066,16 @@ def _dore_options_active_plans_table_html(df: pd.DataFrame) -> str:
     # Source and Status columns removed. The inactive/expired signal that
     # the Status column carried now shows as a dimmed row + row tooltip.
     headers = [
-        ("Symbol", ""), ("Direction", ""), ("Strike", ""),
+        # [2026-12-14, SG request] Order: Symbol, CMP, Expected Stock Move, Strike (+ direction), To Strike,
+        # then the rest as before. Direction is no longer its own column; it sits beside the strike.
+        ("Symbol", ""),
         ("CMP", "Live stock price and day change (quote up to about 30 s old)"),
+        ("Expected Stock Move", "Stock price the 1-SD-style expected move points to in the plan's direction (CE above spot, PE below), to expiry, frozen at mint. Hover for the horizon, source and 2-day equivalent."),
+        ("Strike", "Strike and direction (CE / PE)"),
         ("To Strike", "How far the stock still has to move, in the plan's direction, to reach the strike (OTM), or by how much the strike is already in the money (ITM)"),
         ("Strike Status", "Where the plan is: ACTIVE (entry triggered), ENTRY (entry conditions ready / premium in the entry zone), WAITING (valid, not at entry yet)."),
         ("Confidence Score", "DORE confidence_score (latest seen / at activation)"),
         ("Strike PCR", ""),
-        ("Expected Stock Move", "Stock price the 1-SD-style expected move points to in the plan's direction (CE above spot, PE below), to expiry, frozen at mint. Hover for the horizon, source and 2-day equivalent."),
         ("IV", ""), ("Theta", "₹/day at mint; hover a cell for the theta-basis check"),
         ("Gamma", "Per ₹1 move in the underlying, at mint"),
         ("Blast", ""), ("Last Known Premium", ""),
@@ -5088,14 +5091,14 @@ def _dore_options_active_plans_table_html(df: pd.DataFrame) -> str:
         conflict_title = _fmt_pcr_conflict_title(r)
         cells = [
             f'<td style="font-weight:700;">{_tv_link(r.get("symbol", "—"))}</td>',
-            f'<td style="color:{dir_color};font-weight:700;">{_fmt_text(direction)}</td>',
-            f'<td>{_tv_option_link(r.get("symbol", ""), direction, r.get("strike"), r.get("expiry", ""))}</td>',
             f'<td>{_fmt_cmp(r)}</td>',
+            f'<td>{_fmt_expected_move(r)}</td>',
+            f'<td style="white-space:nowrap;">{_tv_option_link(r.get("symbol", ""), direction, r.get("strike"), r.get("expiry", ""))} '
+            f'<span style="color:{dir_color};font-weight:700;">{_fmt_text(direction)}</span></td>',
             f'<td>{_fmt_to_strike(r)}</td>',
             f'<td>{_fmt_strike_status(r)}</td>',
             f'<td>{_fmt_confidence(r)}</td>',
             f'<td{conflict_title} style="{"cursor:help;" if conflict_title else ""}">{_fmt_pcr(r)}</td>',
-            f'<td>{_fmt_expected_move(r)}</td>',
             f'<td>{_fmt_iv(r)}</td>',
             f'<td>{_fmt_theta(r)}</td>',
             f'<td>{_fmt_gamma(r)}</td>',
