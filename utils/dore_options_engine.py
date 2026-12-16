@@ -261,6 +261,10 @@ class DoreOptionsSettings:
     # [2026-12-14] The 60s live refresh quotes only plans that are tracked or could be (high-conviction
     # stocks); False restores quoting every Stage-1 plan. See dore_live_state._needs_live_quote().
     live_refresh_tradeable_only: bool = True
+    # [2026-12-14] Attach the per-Greek attribution + hypothetical-IV rows to each plan's persisted
+    # `greeks` dict (~0.9 KB per plan). False drops them from the snapshot; the Active Plans Greeks detail
+    # recomputes them from live data either way.
+    greeks_attach_sensitivity: bool = True
     route_high_iv_to_spread: bool = True
     high_iv_spread_min_rr: float = 1.0
 
@@ -1515,6 +1519,86 @@ class GreeksQuote:
             return "theta_exceeds_premium"
         return None
 
+    def validate(self, dir_: str, premium: Optional[float]) -> dict:
+        """[2026-12-14] Structured validation for LIVE Greeks (check() is untouched and still what
+        mint-time qualification uses). Returns
+            {"ok": bool, "status": "valid" | "invalid" | "incomplete",
+             "errors": [...], "warnings": [...], "missing": [...], "quote": GreeksQuote}
+        errors   -> the read must not be stored (it never overwrites the last good snapshot);
+        warnings -> stored, but surfaced (suspicious, or legitimately unusual);
+        missing  -> fields the feed did not send. Missing Delta/Gamma/Theta/Vega = "incomplete"
+                    (stored together, so a partial set is not stored); missing IV is only a warning.
+        Difference from check(): a near-zero delta (< 0.01) is a WARNING here, not a rejection, because
+        a far-OTM contract legitimately decays below it after entry; a tiny positive theta (<= 1% of
+        premium) is a warning; IV outside the plausible range is dropped (as from_chain_row does) with a
+        warning, and the other Greeks are kept. NaN, +/-inf and non-numeric values are errors."""
+        errors, warnings, missing = [], [], []
+        clean = {}
+        for k in ("delta", "gamma", "theta", "vega"):
+            v = getattr(self, k)
+            if v is None:
+                missing.append(k)
+            elif isinstance(v, bool) or not isinstance(v, (int, float)):
+                errors.append(f"invalid_{k}")
+            elif not math.isfinite(v):
+                errors.append(f"nonfinite_{k}")
+            else:
+                clean[k] = float(v)
+        iv_out = None
+        if self.iv is None:
+            warnings.append("iv_missing")
+        elif isinstance(self.iv, bool) or not isinstance(self.iv, (int, float)):
+            errors.append("invalid_iv")
+        elif not math.isfinite(self.iv):
+            errors.append("nonfinite_iv")
+        elif self.iv <= 0:
+            errors.append("iv_nonpositive")
+        else:
+            iv_out = OptionChainSnapshot._sane_iv(self.iv)
+            if iv_out is None:
+                warnings.append("iv_out_of_range")
+        if missing:
+            errors.append("incomplete")
+        if len(clean) == 4 and not any(e.startswith(("nonfinite_", "invalid_")) for e in errors):
+            d, gm, th, vg = clean["delta"], clean["gamma"], clean["theta"], clean["vega"]
+            if abs(d) > 1.0:
+                errors.append("delta_range")
+            elif abs(d) < 0.01:
+                warnings.append("delta_near_zero")
+            if (dir_ == CE and d < 0) or (dir_ == PE and d > 0):
+                errors.append("delta_sign")
+            if gm < 0:
+                errors.append("gamma_negative")
+            if vg < 0:
+                errors.append("vega_negative")
+            if th > 0:
+                if premium and th <= 0.01 * premium:
+                    warnings.append("theta_positive_small")
+                else:
+                    errors.append("theta_positive")
+            if premium and abs(th) > premium:
+                errors.append("theta_exceeds_premium")
+            elif premium and abs(th) > 0.5 * premium:
+                warnings.append("theta_large_vs_premium")
+        status = "valid" if not errors else ("incomplete" if "incomplete" in errors and len(errors) == 1 else "invalid")
+        quote = GreeksQuote(delta=clean.get("delta"), gamma=clean.get("gamma"), theta=clean.get("theta"),
+                            vega=clean.get("vega"), iv=iv_out)
+        return {"ok": not errors, "status": status, "errors": errors, "warnings": warnings,
+                "missing": missing, "quote": quote}
+
+
+def validate_raw_greeks(raw, dir_: str, premium: Optional[float]) -> Optional[dict]:
+    """[2026-12-14] GreeksQuote.validate() for an unsanitised mapping ({delta, gamma, theta, vega, iv},
+    as the live refresh carries it). None when `raw` is not a mapping or carries no Greek at all;
+    otherwise the validate() result. Values are NOT coerced: NaN / inf / strings reach validate()
+    and are reported, not silently turned into None."""
+    if not isinstance(raw, dict):
+        return None
+    q = GreeksQuote(**{k: raw.get(k) for k in ("delta", "gamma", "theta", "vega", "iv")})
+    if not q.has_any:
+        return None
+    return q.validate(dir_, premium)
+
 
 def estimate_premium_scenario(
     premium: float, g: GreeksQuote, spot_move: float, days: float,
@@ -1685,7 +1769,198 @@ def theta_basis_verdict(probe: Optional[dict], settings: "DoreOptionsSettings") 
 # re-derivable from Black-Scholes. Withheld (None) when the chain contradicts
 # the configured theta basis. (fav/stall/adv are handled separately: they
 # fall back to the full BS reprice, which never touches the feed's theta.)
-_THETA_SCALED_KEYS = ("fav_pct_taylor", "fav_pct_ex_gamma", "bs_err_pts", "be_sigma", "theta_pct_day")
+_THETA_SCALED_KEYS = ("fav_pct_taylor", "fav_pct_ex_gamma", "bs_err_pts", "be_sigma", "theta_pct_day",
+                      "attrib", "iv_scen")
+
+class _SkipSensitivity(Exception):
+    pass
+
+
+# [2026-12-14] Hypothetical IV shifts (percentage points) for sensitivity tables. Never a forecast.
+GREEKS_IV_SHIFTS_PTS = (-5.0, -2.0, 0.0, 2.0, 5.0)
+
+ATTRIBUTION_UNITS = {
+    "premium": "INR per option unit (one share/contract unit, NOT per lot)",
+    "delta": "premium change per INR 1 move in the underlying (signed: puts negative)",
+    "gamma": "change in delta per INR 1 move in the underlying",
+    "theta": "INR of premium per day; 'days' follows greeks_theta_basis (calendar or trading sessions)",
+    "vega": "INR of premium per 1 percentage-point change in IV",
+    "iv_shift": "percentage points (e.g. -2.0 means IV 30% -> 28%)",
+}
+
+
+def attribute_scenario(premium: float, g: "GreeksQuote", spot_move: float, days: float,
+                       iv_shift_pts: float = 0.0, *, strike: Optional[float] = None,
+                       spot: Optional[float] = None, dir_: Optional[str] = None,
+                       vol_pct: Optional[float] = None, years_after_hold: Optional[float] = None,
+                       max_gamma_share: float = 0.25, prefer_bs: bool = False) -> dict:
+    """[2026-12-14] Auditable wrapper around estimate_premium_scenario() -- it adds NO second pricing
+    engine. Exposes what that function already computes but the evaluator never returned:
+
+        delta_pnl + gamma_pnl + theta_pnl + vega_pnl == pre_floor_change   (exactly; units in
+        ATTRIBUTION_UNITS), pre_floor_premium == premium + pre_floor_change.
+        floor_adjustment = final Taylor premium - pre_floor_premium (>= 0; the intrinsic/zero floor).
+        The contributions are never rescaled to match anything else.
+
+    `taylor` is the second-order estimate above. `bs_reprice` (only when strike, spot, dir_, vol_pct and
+    years_after_hold are given) is a full Black-Scholes repricing (r=0, strike's own IV + shift) -- a
+    different calculation, reported beside it with `taylor_minus_bs`, not blended into it.
+    `method` says which of the two `final_premium` is: "bs" when Taylor is unreliable (gamma share of the
+    delta+gamma move above max_gamma_share) or prefer_bs, else "taylor". `reliable` is that gamma-share
+    test (Taylor's own validity)."""
+    floor = _approx_intrinsic(float(strike), float(spot) + spot_move, dir_) \
+        if (strike is not None and spot is not None and dir_ in (CE, PE)) else 0.0
+    r = estimate_premium_scenario(premium, g, spot_move, days, iv_shift_pts, floor)
+    contrib = {"delta": r["delta_pnl"], "gamma": r["gamma_pnl"], "theta": r["theta_pnl"], "vega": r["vega_pnl"]}
+    pre_change = contrib["delta"] + contrib["gamma"] + contrib["theta"] + contrib["vega"]
+    pre_premium = premium + pre_change
+    den = abs(contrib["delta"]) + contrib["gamma"]
+    gamma_share = (contrib["gamma"] / den) if den > 0 else 0.0
+    reliable = bool(gamma_share <= max_gamma_share)
+    bs = None
+    if None not in (strike, spot) and dir_ in (CE, PE) and vol_pct and vol_pct > 0 and years_after_hold is not None:
+        px = _bs_price(float(spot) + spot_move, float(strike), max(float(years_after_hold), 0.0),
+                       max(vol_pct / 100.0 + iv_shift_pts / 100.0, 0.01), dir_)
+        bs = {"premium": px, "change": px - premium, "taylor_minus_bs": r["premium"] - px}
+    method = "bs" if (bs is not None and (prefer_bs or not reliable)) else "taylor"
+    final = bs["premium"] if method == "bs" else r["premium"]
+
+    def _pct(x):
+        return (x / premium * 100.0) if premium else None
+
+    return {
+        "inputs": {"premium": premium, "spot_move": spot_move, "days": days, "iv_shift_pts": iv_shift_pts},
+        "contributions": contrib,
+        "contributions_pct_of_premium": {k: _pct(v) for k, v in contrib.items()},
+        "pre_floor_change": pre_change,
+        "pre_floor_premium": pre_premium,
+        "reconciliation_error": pre_change - (r["delta_pnl"] + r["gamma_pnl"] + r["theta_pnl"] + r["vega_pnl"]),
+        "floor": floor,
+        "floor_applied": bool(r["floored"]),
+        "floor_adjustment": r["premium"] - pre_premium,
+        "taylor_premium": r["premium"],
+        "bs_reprice": bs,
+        "final_premium": final,
+        "final_change_pct": _pct(final - premium),
+        "method": method,
+        "reliable": reliable,
+        "gamma_share": gamma_share,
+        "units": ATTRIBUTION_UNITS,
+    }
+
+
+def _reach_for_shift(delta_abs: float, gamma: float, vega: float, theta_cost: float, sigma_hold: float,
+                     premium: float, t1: Optional[float], t2: Optional[float], shift: float) -> dict:
+    """Required thesis-direction underlying move (INR and hold-window sigmas, delta+gamma terms) to
+    break even / reach T1 / reach T2 when IV moves by `shift` points. The vega gain (or loss) offsets
+    (or adds to) the theta bled: need = (target - premium) + theta_cost - vega*shift, floored at 0.
+    A DISTANCE in sigmas, not a probability. shift == 0 reproduces _plan_level_greeks' IV-flat numbers."""
+    vega_pnl = vega * shift
+    out = {"theta_cost": theta_cost, "vega_pnl": vega_pnl}
+
+    def _mv(need_gain):
+        return _required_move(delta_abs, gamma, need_gain + theta_cost - vega_pnl)
+
+    be = _mv(0.0)
+    out["be_move"], out["be_sigma"] = be, (be / sigma_hold if sigma_hold > 0 else None)
+    for name, tgt in (("t1", t1), ("t2", t2)):
+        if tgt is None:
+            continue
+        mv = _mv(tgt - premium)
+        out[f"{name}_move"] = mv
+        out[f"{name}_sigma_req"] = mv / sigma_hold if sigma_hold > 0 else None
+    return out
+
+
+def iv_sensitivity(premium: float, g: "GreeksQuote", *, strike: float, spot: float, dir_: str,
+                   hold_days: float, theta_days: float, sigma_hold: float, move_sigma: float = 1.0,
+                   t1: Optional[float] = None, t2: Optional[float] = None,
+                   cal_days: Optional[float] = None, settings: Optional["DoreOptionsSettings"] = None,
+                   shifts=GREEKS_IV_SHIFTS_PTS) -> list:
+    """[2026-12-14] One row per HYPOTHETICAL IV shift (percentage points; 0 = IV flat) -- not a forecast
+    of where IV will go. Each row: projected premium after a `move_sigma`-sigma thesis-direction move over
+    the hold (premium_fav) and with the stock unchanged (premium_stall), both through attribute_scenario()
+    (Taylor, with the existing Black-Scholes fallback), plus break-even / T1 / T2 required moves and the
+    theta cost over the hold. diff_vs_flat_* is the effect of the shift alone. Theta-dependent numbers
+    are only meaningful when the feed's theta basis is verified: callers must not show them otherwise."""
+    st = settings or DORE_OPTIONS_DEFAULTS
+    sgn = 1.0 if dir_ == CE else -1.0
+    move = float(move_sigma) * float(sigma_hold)
+    yrs_after = (max(cal_days - hold_days, 0.0) / 365.0) if cal_days else None
+    prefer_bs = bool(cal_days and hold_days >= float(st.greeks_bs_hold_dte_frac) * cal_days)
+    max_gs = float(st.greeks_scenario_max_gamma_share)
+    theta_cost = abs(g.theta) * theta_days
+    rows, flat = [], None
+    for s_ in sorted(set(float(x) for x in shifts) | {0.0}):
+        kw = dict(strike=strike, spot=spot, dir_=dir_, vol_pct=g.iv, years_after_hold=yrs_after,
+                  max_gamma_share=max_gs, prefer_bs=prefer_bs)
+        fav = attribute_scenario(premium, g, sgn * move, theta_days, s_, **kw)
+        stall = attribute_scenario(premium, g, 0.0, theta_days, s_, **kw)
+        row = {"shift_pts": s_, "iv_flat": s_ == 0.0, "hypothetical": s_ != 0.0,
+               "premium_fav": fav["final_premium"], "pct_fav": fav["final_change_pct"],
+               "premium_stall": stall["final_premium"], "pct_stall": stall["final_change_pct"],
+               "method": fav["method"], "reliable": fav["reliable"],
+               **_reach_for_shift(abs(g.delta), g.gamma, g.vega, theta_cost, sigma_hold, premium, t1, t2, s_)}
+        if s_ == 0.0:
+            flat = row
+        rows.append(row)
+    for row in rows:
+        row["diff_vs_flat_fav"] = row["premium_fav"] - flat["premium_fav"]
+        row["diff_vs_flat_stall"] = row["premium_stall"] - flat["premium_stall"]
+    return rows
+
+
+def position_greeks_sensitivity(*, direction: str, strike: float, expiry: Optional[str], premium: float,
+                                spot: float, g: "GreeksQuote", t1: Optional[float] = None,
+                                t2: Optional[float] = None, theta_verified: Optional[bool] = None,
+                                settings: Optional["DoreOptionsSettings"] = None) -> dict:
+    """[2026-12-14] The same scenario set evaluate_candidate_greeks builds at mint (favourable / stall /
+    adverse + the IV table), recomputed for an OPEN position from its current Greeks, premium and spot, so
+    the Active Plans detail view needs no stored scenario dict and makes no API call. Greeks must already
+    be validated by the caller. {"ok": False, "why": ...} when it cannot be computed honestly."""
+    st = settings or DORE_OPTIONS_DEFAULTS
+    if not premium or premium <= 0 or not spot or spot <= 0:
+        return {"ok": False, "why": "no_premium_or_spot"}
+    if g.delta is None or g.gamma is None or g.theta is None or g.vega is None:
+        return {"ok": False, "why": "incomplete"}
+    if not g.iv or g.iv <= 0:
+        return {"ok": False, "why": "no_iv"}
+    if theta_verified is False:
+        return {"ok": False, "why": "theta_basis_mismatch"}
+    cal = None
+    try:
+        from utils.nse_calendar import years_to_expiry as _yte
+        yrs = _yte(expiry) if expiry else None
+        cal = yrs * 365.0 if (yrs is not None and yrs > 0) else None
+    except Exception:
+        cal = None
+    hold = max(0.1, float(st.greeks_scenario_hold_days))
+    if cal is not None:
+        hold = max(0.05, min(hold, cal))
+    tdays = _theta_days(hold, getattr(st, "greeks_theta_basis", "calendar"))
+    sigma_hold = spot * (g.iv / 100.0) * math.sqrt(1.0 / 365.0) * math.sqrt(hold)
+    if sigma_hold <= 0:
+        return {"ok": False, "why": "no_sigma"}
+    sgn = 1.0 if direction == CE else -1.0
+    move = float(st.greeks_scenario_move_sigma) * sigma_hold
+    kw = dict(strike=float(strike), spot=float(spot), dir_=direction, vol_pct=g.iv,
+              years_after_hold=(max(cal - hold, 0.0) / 365.0) if cal else None,
+              max_gamma_share=float(st.greeks_scenario_max_gamma_share),
+              prefer_bs=bool(cal and hold >= float(st.greeks_bs_hold_dte_frac) * cal))
+    adv_shift = -float(st.greeks_scenario_adverse_iv_shift_pts)
+    return {
+        "ok": True, "hold_days": hold, "theta_days": tdays, "sigma_hold": sigma_hold, "move": move,
+        "expiry_known": cal is not None,
+        "scenarios": {
+            "favourable": attribute_scenario(premium, g, sgn * move, tdays, 0.0, **kw),
+            "stall": attribute_scenario(premium, g, 0.0, tdays, 0.0, **kw),
+            "adverse": attribute_scenario(premium, g, -sgn * move, tdays, adv_shift, **kw),
+        },
+        "iv_table": iv_sensitivity(premium, g, strike=float(strike), spot=float(spot), dir_=direction,
+                                   hold_days=hold, theta_days=tdays, sigma_hold=sigma_hold,
+                                   move_sigma=float(st.greeks_scenario_move_sigma), t1=t1, t2=t2,
+                                   cal_days=cal, settings=st),
+    }
 
 
 def evaluate_candidate_greeks(
@@ -1846,6 +2121,37 @@ def evaluate_candidate_greeks(
         "theta_basis_configured": _basis,
         **{k: v for k, v in (theta_verdict or {}).items() if k != "theta_verified"},
     }
+    # [2026-12-14] Auditable per-Greek attribution of the favourable scenario + the hypothetical-IV table
+    # (shared code with the Active Plans detail view: attribute_scenario / iv_sensitivity). Compact and
+    # additive: no existing key changes. Withheld with the other theta-dependent keys below.
+    try:
+        if not getattr(settings, "greeks_attach_sensitivity", True):
+            raise _SkipSensitivity()
+        _yrs_after = (max(_cal - hold, 0.0) / 365.0) if _cal is not None else None
+        _fa = attribute_scenario(premium, g, sgn * move, _tdays, 0.0, strike=float(strike), spot=spot,
+                                 dir_=dir_, vol_pct=g.iv, years_after_hold=_yrs_after,
+                                 max_gamma_share=float(settings.greeks_scenario_max_gamma_share),
+                                 prefer_bs=bool(_cal is not None and hold >= float(settings.greeks_bs_hold_dte_frac) * _cal))
+        _out["attrib"] = {
+            "delta": round(_fa["contributions"]["delta"], 3), "gamma": round(_fa["contributions"]["gamma"], 3),
+            "theta": round(_fa["contributions"]["theta"], 3), "vega": round(_fa["contributions"]["vega"], 3),
+            "pre_floor_change": round(_fa["pre_floor_change"], 3),
+            "pre_floor_premium": round(_fa["pre_floor_premium"], 3),
+            "floor_adj": round(_fa["floor_adjustment"], 3), "final": round(_fa["final_premium"], 3),
+            "method": _fa["method"], "reliable": _fa["reliable"],
+        }
+        _ivs = iv_sensitivity(premium, g, strike=float(strike), spot=spot, dir_=dir_, hold_days=hold,
+                              theta_days=_tdays, sigma_hold=sigma_hold,
+                              move_sigma=float(settings.greeks_scenario_move_sigma), cal_days=_cal,
+                              settings=settings)
+        _out["iv_scen"] = [{"s": r_["shift_pts"], "fav_pct": round(r_["pct_fav"], 1) if r_["pct_fav"] is not None else None,
+                            "stall_pct": round(r_["pct_stall"], 1) if r_["pct_stall"] is not None else None,
+                            "m": r_["method"]} for r_ in _ivs]
+    except _SkipSensitivity:
+        _out["attrib"] = _out["iv_scen"] = None
+    except Exception:
+        logger.debug("[evaluate_candidate_greeks] attribution/IV table skipped", exc_info=True)
+        _out["attrib"] = _out["iv_scen"] = None
     if _theta_bad:
         _out["theta_basis_mismatch"] = True
         for _k in _THETA_SCALED_KEYS:
@@ -1892,6 +2198,21 @@ def _plan_level_greeks(cg: Optional[dict], premium: Optional[float],
             if _theta_ok else None)
     if target1 is not None and cg.get("fav_pct") is not None:
         out["t1_ok_fav"] = bool(cg["fav_pct"] >= (target1 / premium - 1.0) * 100.0)
+    # [2026-12-14] IV-adjusted reachability. HYPOTHETICAL sensitivity rows (IV shift in percentage
+    # points; 0 = the IV-flat numbers above), never a forecast. Distances in INR and hold-window sigmas,
+    # NOT probabilities, and not a statement that a target is reachable. Withheld when theta is untrusted.
+    if _theta_ok and isinstance(cg.get("iv_scen"), list) and cg.get("vega") is not None:
+        rows = []
+        for r_ in cg["iv_scen"]:
+            reach = _reach_for_shift(abs(cg["delta"]), cg["gamma"], cg["vega"], theta_cost, sigma_hold,
+                                     premium, target1, target2, float(r_["s"]))
+            # Persisted compactly (snapshot egress): sigma distances only. INR moves, vega P&L and the
+            # (shift-independent) theta cost are recomputed by iv_sensitivity() when displayed.
+            rows.append({**r_,
+                         **{k: round(reach[k], 2) for k in ("be_sigma", "t1_sigma_req", "t2_sigma_req")
+                            if reach.get(k) is not None}})
+        out["iv_theta_cost"] = round(theta_cost, 3)
+        out["iv_scen"] = rows
     return out
 
 

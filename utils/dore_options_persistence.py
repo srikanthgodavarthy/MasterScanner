@@ -600,24 +600,24 @@ _LIVE_GREEK_KEYS = ("delta", "gamma", "theta", "vega", "iv")
 
 
 def _read_live_greeks(row, direction: str, premium) -> Optional[dict]:
-    """[2026-12-14] The contract's Greeks as the live refresh just read them off the
-    (<=60s cached) option chain -- row["live_greeks"], set by utils.dore_live_state.
-    Returns None when absent, incomplete, or failing the same GreeksQuote sanity check the
-    mint path uses (wrong delta sign, negative gamma/vega, theta > premium ...). A rejected
-    read is never persisted as if it were a fact; "check" carries the reason code instead
-    when the values were present but bad. Raw feed units: not rescaled here."""
+    """[2026-12-14] The contract's Greeks as the live refresh just read them off the (<=60s cached)
+    option chain -- row["live_greeks"], set by utils.dore_live_state. None when absent or empty.
+    Otherwise validated with GreeksQuote.validate() (live-only; mint-time check() is unchanged):
+    NaN / +-inf / non-numeric values, a wrong delta sign, negative gamma or vega, theta above premium,
+    non-positive IV and missing Delta/Gamma/Theta/Vega are ERRORS and the read is not stored; suspicious
+    values (near-zero delta, large theta, IV missing or outside the plausible range) are WARNINGS and are
+    stored. "check" is the first error code ("" when clean), as before; "errors" / "warnings" carry the
+    full lists. An out-of-range IV is dropped (None), exactly as from_chain_row does at mint. Raw feed
+    units: nothing is rescaled here."""
     try:
         g = row.get("live_greeks") if hasattr(row, "get") else None
-        if not isinstance(g, dict):
+        from utils.dore_options_engine import validate_raw_greeks
+        v = validate_raw_greeks(g, direction, _positive_float(premium))
+        if v is None:
             return None
-        from utils.dore_options_engine import GreeksQuote
-        q = GreeksQuote(**{k: (float(g[k]) if isinstance(g.get(k), (int, float))
-                              and not isinstance(g.get(k), bool) and g[k] == g[k] else None)
-                           for k in _LIVE_GREEK_KEYS})
-        if not q.has_any:
-            return None
-        bad = q.check(direction, _positive_float(premium))
-        return {"check": bad or "", "delta": q.delta, "gamma": q.gamma, "theta": q.theta,
+        q = v["quote"]
+        return {"check": (v["errors"][0] if v["errors"] else ""), "errors": list(v["errors"]),
+                "warnings": list(v["warnings"]), "delta": q.delta, "gamma": q.gamma, "theta": q.theta,
                 "vega": q.vega, "iv": q.iv}
     except Exception:
         return None
@@ -2817,8 +2817,15 @@ def active_plan_rows(open_plans: dict) -> list[dict]:
                 "greeks_theta_verified_at_mint": plan.greeks_theta_verified_at_mint,
                 "expected_price_at_mint": plan.expected_price_at_mint,
                 "delta_at_entry": plan.delta_at_entry,
+                "gamma_at_entry": plan.gamma_at_entry,
+                "theta_at_entry": plan.theta_at_entry,
                 "vega_at_entry": plan.vega_at_entry,
                 "iv_at_entry": plan.iv_at_entry,
+                "greeks_entry_at": plan.greeks_entry_at or "",
+                "greeks_entry_check": plan.greeks_entry_check or "",
+                "greeks_delta_at_mint": plan.greeks_delta_at_mint,
+                "greeks_vega_at_mint": plan.greeks_vega_at_mint,
+                "greeks_iv_at_mint": plan.greeks_iv_at_mint,
                 "live_delta": plan.live_delta,
                 "live_gamma": plan.live_gamma,
                 "live_theta": plan.live_theta,

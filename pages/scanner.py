@@ -5132,6 +5132,188 @@ def _dore_options_active_plans_table_html(df: pd.DataFrame) -> str:
     )
 
 
+_GD_STATUS_STYLE = {
+    "FRESH": ("#3fb950", "Fresh"), "AGING": ("#d29922", "Aging"), "STALE": ("#f85149", "Stale"),
+    "INVALID": ("#f85149", "Invalid"), "UNAVAILABLE": ("#8b949e", "Unavailable"),
+}
+
+
+def _gd_fmt(v, key: str) -> str:
+    """Greek value for display. Missing -> em dash (never 0)."""
+    try:
+        if v is None or (isinstance(v, float) and v != v):
+            return '<span style="color:var(--muted)" title="not recorded">—</span>'
+        f = float(v)
+    except (TypeError, ValueError):
+        return '<span style="color:var(--muted)">—</span>'
+    dec = {"delta": 3, "gamma": 4, "theta": 2, "vega": 2, "iv": 1}.get(key, 2)
+    return f"{f:+.{dec}f}" if key in ("delta", "theta") else f"{f:.{dec}f}"
+
+
+def _gd_money(v, dec: int = 2, signed: bool = True) -> str:
+    try:
+        if v is None or v != v:
+            return '<span style="color:var(--muted)">—</span>'
+        f = float(v)
+    except (TypeError, ValueError):
+        return '<span style="color:var(--muted)">—</span>'
+    col = "" if not signed else (" style=\"color:#3fb950\"" if f > 0 else " style=\"color:#f85149\"" if f < 0 else "")
+    return f"<span{col}>{f:+,.{dec}f}</span>" if signed else f"{f:,.{dec}f}"
+
+
+def _gd_change_cell(r: dict) -> str:
+    if r.get("abs") is None:
+        return '<span style="color:var(--muted)">—</span>'
+    unit = " pts" if r["key"] == "iv" else ""
+    dec = {"delta": 3, "gamma": 4, "theta": 2, "vega": 2, "iv": 1}[r["key"]]
+    pct = f' <span style="color:var(--muted)">({r["pct"]:+.0f}%)</span>' if r.get("pct") is not None else ""
+    ref = f' <span style="color:var(--muted);font-size:10px">vs {r["ref"]}</span>' if r.get("ref") == "mint" else ""
+    return f'{r["abs"]:+.{dec}f}{unit}{pct}{ref}'
+
+
+def _dore_greeks_detail_html(row: dict, view: dict, sens: dict | None, sens_note: str) -> str:
+    """[2026-12-14] One plan's Greeks detail: mint / entry / live side by side with change and data age,
+    premium attribution by Greek, and the hypothetical IV table. Pure HTML from values already in hand:
+    no API call. Missing values show as a dash, never 0; the entry snapshot is never replaced by live."""
+    fr = view["freshness"]
+    col, name = _GD_STATUS_STYLE.get(fr["status"], ("#8b949e", fr["status"]))
+    age = _gm_fmt_age(fr.get("age_s"))
+    head = (f'<div style="margin:8px 0 4px;font-weight:700;">{html.escape(str(row.get("symbol")))} '
+            f'{html.escape(str(row.get("direction")))} {float(row.get("strike") or 0):g} '
+            f'<span style="color:var(--muted);font-weight:400;">exp {html.escape(str(row.get("expiry") or ""))}</span> '
+            f'<span style="color:{col};font-weight:700;border:1px solid {col};border-radius:8px;padding:0 6px;'
+            f'font-size:11px;margin-left:6px;" title="{html.escape(fr.get("reason") or "")}">{name}</span></div>')
+    meta = (f'<div style="font-size:11px;color:var(--muted);margin-bottom:4px;">'
+            f'Entry snapshot: {html.escape(str(view["entry_at"] or "not captured"))} · '
+            f'last good live read: {html.escape(str(view["live_at"] or "none"))}'
+            f' · data age {age}</div>')
+    warn = "".join(f'<div style="font-size:11px;color:#d29922;">⚠ {html.escape(w)}</div>' for w in view["warnings"])
+    trs = []
+    for r in view["rows"]:
+        trs.append("<tr>" + f"<td>{r['label']}</td>"
+                   f'<td class="col-num">{_gd_fmt(r["mint"], r["key"])}</td>'
+                   f'<td class="col-num">{_gd_fmt(r["entry"], r["key"])}</td>'
+                   f'<td class="col-num">{_gd_fmt(r["live"], r["key"])}</td>'
+                   f'<td class="col-num">{_gd_change_cell(r)}</td></tr>')
+    greeks_tbl = ('<table class="ap-table"><thead><tr><th>Metric</th><th>At Mint</th><th>At Entry</th>'
+                  '<th>Live</th><th>Change</th></tr></thead><tbody>' + "".join(trs) + "</tbody></table>")
+    interp = ("<ul style='margin:4px 0 0 16px;font-size:12px;'>" + "".join(f"<li>{html.escape(t)}</li>" for t in view["interpretation"])
+              + "</ul><div style='font-size:10px;color:var(--muted);'>Diagnostics only: not a buy or sell signal.</div>"
+              if view["interpretation"] else "")
+    out = [head, meta, warn, greeks_tbl, interp]
+
+    if sens and sens.get("ok"):
+        sc = sens["scenarios"]
+        names = (("favourable", "Stock +1σ, IV flat"), ("stall", "Stock flat, IV flat"), ("adverse", "Stock −1σ, IV down"))
+
+        def _c(f):
+            return "".join(f"<td class='col-num'>{f(sc[k])}</td>" for k, _ in names)
+
+        rowsx = [
+            ("Delta", lambda a: _gd_money(a["contributions"]["delta"])),
+            ("Gamma", lambda a: _gd_money(a["contributions"]["gamma"])),
+            ("Theta", lambda a: _gd_money(a["contributions"]["theta"])),
+            ("Vega", lambda a: _gd_money(a["contributions"]["vega"])),
+            ("<b>Total change (pre-floor)</b>", lambda a: _gd_money(a["pre_floor_change"])),
+            ("Projected premium (pre-floor)", lambda a: _gd_money(a["pre_floor_premium"], signed=False)),
+            ("Intrinsic floor adjustment", lambda a: _gd_money(a["floor_adjustment"]) if a["floor_applied"] else "—"),
+            ("<b>Final projected premium</b>", lambda a: _gd_money(a["final_premium"], signed=False)),
+            ("Method · reliability", lambda a: f'{"Black-Scholes" if a["method"] == "bs" else "Taylor"} · '
+                                              f'{"valid" if a["reliable"] else "warning: gamma-heavy"}'),
+            ("Black-Scholes reprice (reference)", lambda a: _gd_money(a["bs_reprice"]["premium"], signed=False) if a.get("bs_reprice") else "—"),
+        ]
+        body = "".join(f"<tr><td>{lab}</td>{_c(fn)}</tr>" for lab, fn in rowsx)
+        out.append('<div style="margin-top:8px;font-weight:600;font-size:12px;">Premium attribution — '
+                   f'₹ per option unit, over {sens["hold_days"]:.1f} day(s) (σ move ₹{sens["move"]:,.2f})</div>'
+                   '<table class="ap-table"><thead><tr><th></th>' + "".join(f"<th>{lab}</th>" for _, lab in names)
+                   + "</tr></thead><tbody>" + body + "</tbody></table>"
+                   '<div style="font-size:10px;color:var(--muted);">Delta+Gamma+Theta+Vega = total change, exactly. '
+                   'Taylor estimate; Black-Scholes shown separately, never blended. Theta days follow the configured basis; '
+                   'vega is per 1 IV point.</div>')
+        ivr = []
+        for r in sens["iv_table"]:
+            lab = "IV flat" if r["iv_flat"] else f'IV {r["shift_pts"]:+g} pts'
+            sg = lambda v: "—" if v is None else f"{v:.2f}σ"
+            ivr.append(f"<tr><td>{lab}</td><td class='col-num'>{_gd_money(r['premium_fav'], signed=False)}"
+                       f" <span style='color:var(--muted)'>({r['pct_fav']:+.0f}%)</span></td>"
+                       f"<td class='col-num'>{_gd_money(r['premium_stall'], signed=False)}</td>"
+                       f"<td class='col-num'>{_gd_money(r['diff_vs_flat_fav']) if not r['iv_flat'] else '—'}</td>"
+                       f"<td class='col-num'>{sg(r.get('be_sigma'))}</td><td class='col-num'>{sg(r.get('t1_sigma_req'))}</td>"
+                       f"<td class='col-num'>{sg(r.get('t2_sigma_req'))}</td>"
+                       f"<td class='col-num'>{_gd_money(r['theta_cost'], signed=False)}</td></tr>")
+        out.append('<div style="margin-top:8px;font-weight:600;font-size:12px;">IV sensitivity — hypothetical shifts, not forecasts</div>'
+                   '<table class="ap-table"><thead><tr><th>Scenario</th><th>Premium, stock +1σ</th><th>Premium, stock flat</th>'
+                   '<th>Shift effect</th><th>Break-even</th><th>To T1</th><th>To T2</th><th>Theta cost</th></tr></thead><tbody>'
+                   + "".join(ivr) + "</tbody></table>"
+                   '<div style="font-size:10px;color:var(--muted);">Required stock move in hold-window standard deviations '
+                   '(σ). A distance, not a probability, and not a statement that a target is reachable.</div>')
+    elif sens_note:
+        out.append(f'<div style="font-size:11px;color:var(--muted);margin-top:6px;">Scenarios unavailable: {html.escape(sens_note)}</div>')
+    return '<div style="border-top:1px solid var(--border,#30363d);padding-bottom:6px;">' + "".join(out) + "</div>"
+
+
+def _gm_fmt_age(sec) -> str:
+    from utils.greeks_monitor import fmt_age
+    return fmt_age(sec)
+
+
+def _render_dore_greeks_detail(active_rows: list) -> None:
+    """[2026-12-14, SG request] Expandable Greeks detail under the Active Plans tables (the tables
+    themselves are unchanged). Uses only data already loaded: the plan rows, the 30 s-cached stock
+    quotes the table already fetched, and the cached live-state snapshot -- no extra API call."""
+    if not active_rows:
+        return
+    try:
+        from utils.greeks_monitor import position_view
+        from utils.dore_options_engine import GreeksQuote, position_greeks_sensitivity, validate_raw_greeks
+        try:
+            quotes = _dore_underlying_quotes(tuple(sorted({str(r.get("symbol")).upper() for r in active_rows})))
+        except Exception:
+            quotes = {}
+        latest = {}
+        try:
+            from utils.scan_state import load_snapshot_payload_cached
+            for lr in ((load_snapshot_payload_cached("dore_live_state") or {}).get("live_state") or []):
+                if isinstance(lr, dict) and lr.get("live_greeks") is not None:
+                    latest[(str(lr.get("symbol")), lr.get("direction"), round(float((lr.get("primary") or {}).get("strike") or lr.get("strike") or 0), 2), str(lr.get("expiry")))] = lr
+        except Exception:
+            latest = {}
+        with st.expander(f"📐 Greeks detail — mint / entry / live ({len(active_rows)})", expanded=False):
+            st.caption("Per-option-unit figures. Live values are the last successful read from the 60 s option-chain refresh; "
+                       "a failed read never replaces them. Entry values are frozen at the first clean read after entry.")
+            for r in active_rows:
+                key = (str(r.get("symbol")), r.get("direction"), round(float(r.get("strike") or 0), 2), str(r.get("expiry")))
+                lr = latest.get(key)
+                latest_read = None
+                if lr is not None:
+                    latest_read = validate_raw_greeks(lr.get("live_greeks"), r.get("direction"), r.get("last_premium"))
+                view = position_view(r, latest_read=latest_read)
+                g_src = view["live"] if view["has_live"] else (view["entry"] if view["has_entry"] else None)
+                sens, note = None, ""
+                if g_src is None:
+                    note = "no live or entry Greeks stored yet"
+                else:
+                    q = quotes.get(str(r.get("symbol")).upper()) or {}
+                    spot = q.get("cmp") or r.get("saved_entry_underlying")
+                    gq = GreeksQuote(**{k: g_src.get(k) for k in ("delta", "gamma", "theta", "vega", "iv")})
+                    sens = position_greeks_sensitivity(
+                        direction=r.get("direction"), strike=float(r.get("strike") or 0), expiry=r.get("expiry"),
+                        premium=float(r.get("last_premium") or 0), spot=float(spot or 0), g=gq,
+                        t1=r.get("saved_target1"), t2=r.get("saved_target2"),
+                        theta_verified=r.get("greeks_theta_verified_at_mint"))
+                    if not sens.get("ok"):
+                        note = {"theta_basis_mismatch": "the feed's theta basis could not be verified",
+                                "no_iv": "IV missing", "no_premium_or_spot": "no current premium or stock price",
+                                }.get(sens.get("why"), str(sens.get("why")))
+                        sens = None
+                    elif not view["has_live"]:
+                        note = ""
+                        view["warnings"].append("Scenarios use the ENTRY Greeks (no live read stored).")
+                st.markdown(_dore_greeks_detail_html(r, view, sens, note), unsafe_allow_html=True)
+    except Exception:
+        logger.exception("[scanner] DORE Greeks detail failed to render (non-fatal)")
+
+
 def _dore_spread_ideas_html(rows: list) -> str:
     """[2026-12-11] Latest scan's high-IV setups priced as debit spreads (per-unit numbers from LTPs)."""
     if not rows:
@@ -5534,6 +5716,7 @@ def _render_dore_options_active_plans_tab() -> None:
                 st.caption("No DORE setups carried over from a previous day are currently open.")
             else:
                 st.markdown(_dore_options_active_plans_table_html(prev_df), unsafe_allow_html=True)
+        _render_dore_greeks_detail([r for r in active_all if r.get("status") == "ACTIVE"])
         if overflow_rows:
             try:
                 with st.expander(f"➕ More active plans ({len(overflow_rows)})", expanded=False):
