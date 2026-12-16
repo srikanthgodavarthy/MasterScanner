@@ -4687,6 +4687,47 @@ def _expected_price_view(row):
             "pct": (price - spot) / spot * 100.0, "up": up, "approx": approx}
 
 
+@st.cache_data(ttl=30, show_spinner=False)
+def _dore_underlying_quotes(symbols: tuple) -> dict:
+    """[2026-12-14, SG request] {SYMBOL: {"cmp", "pct_chg"}} for the Active Plans table: one batched
+    Upstox full-quote call for the stocks (net_change gives the day % vs previous close) plus one
+    quote per index, at CRITICAL priority and cached 30 s, so a page render costs at most a few
+    calls per 30 s. Fail-soft: a symbol that cannot be quoted is simply absent (the cells show a
+    dash). Deliberately no yfinance fallback -- that is the rate-limited path."""
+    out: dict = {}
+    try:
+        from utils.upstox_budget import critical
+        from utils.upstox_client import (_auth_headers, _fetch_quotes_batch, fetch_index_quote,
+                                         resolve_instrument_key)
+        if _auth_headers() is None:      # no Upstox token: nothing to call (and no instrument-master download)
+            return out
+        idx = {"NIFTY", "SENSEX", "BANKNIFTY"}
+        with critical():
+            for sym in symbols:
+                if sym in idx:
+                    q = fetch_index_quote(sym) or {}
+                    px = q.get("price")
+                    if px:
+                        out[sym] = {"cmp": float(px), "pct_chg": q.get("pct_chg")}
+            ikeys = {s: resolve_instrument_key(s) for s in symbols if s not in idx}
+            ikeys = {s: k for s, k in ikeys.items() if k}
+            if ikeys:
+                rows = _fetch_quotes_batch(list(ikeys.values())) or {}
+                k2s = {k: s for s, k in ikeys.items()}
+                for k, row in rows.items():
+                    sym = k2s.get(k)
+                    last = row.get("last_price")
+                    if not sym or not last:
+                        continue
+                    nc = row.get("net_change")
+                    prev = (float(last) - float(nc)) if nc is not None else None
+                    out[sym] = {"cmp": float(last),
+                                "pct_chg": round(float(nc) / prev * 100.0, 2) if prev else None}
+    except Exception:
+        logger.exception("[scanner] Active Plans underlying quotes failed (non-fatal; cells show a dash)")
+    return out
+
+
 def _dore_options_active_plans_table_html(df: pd.DataFrame) -> str:
     """[2026-08-01] DORE Options Engine — Active Plans tab. Renders every
     currently-OPEN DoreOptionsPlan (utils.dore_options_persistence.
@@ -4934,6 +4975,46 @@ def _dore_options_active_plans_table_html(df: pd.DataFrame) -> str:
         return (f'<span style="cursor:help;" title="Put OI / call OI summed over the strike ±2 strikes, '
                 f'frozen at mint (not scored)">{float(pcr):.2f}</span>')
 
+    # [2026-12-14, SG request] Live stock price, its day change, and how far the stock still has to
+    # travel to reach the plan's strike. Live quotes (cached 30 s), not the at-mint snapshot.
+    try:
+        _quotes = _dore_underlying_quotes(tuple(sorted({str(x).upper() for x in df["symbol"].dropna()})))
+    except Exception:
+        _quotes = {}
+
+    def _fmt_cmp(row):
+        q = _quotes.get(str(row.get("symbol") or "").upper())
+        if not q:
+            return ('<span style="color:var(--muted);cursor:help;" '
+                    'title="Live quote unavailable this refresh">—</span>')
+        pct = q.get("pct_chg")
+        if pct is None:
+            sub = ""
+        else:
+            col = "#3fb950" if pct > 0 else "#f85149" if pct < 0 else "#8b949e"
+            sub = (f'<div style="font-size:11px;font-weight:400;color:{col};">'
+                   f'{"+" if pct > 0 else ""}{pct:.2f}%</div>')
+        return (f'<span style="cursor:help;" title="Live stock price (up to about 30 s old) and day change '
+                f'vs previous close">₹{q["cmp"]:,.2f}</span>{sub}')
+
+    def _fmt_to_strike(row):
+        q = _quotes.get(str(row.get("symbol") or "").upper())
+        k = _f(row.get("strike"))
+        if not q or k is None or q["cmp"] <= 0:
+            return '<span style="color:var(--muted);">—</span>'
+        cmp_px = q["cmp"]
+        # Distance in the TRADE's direction: CE needs the stock to rise to the strike, PE to fall.
+        dist = (k - cmp_px) if row.get("direction") == "CE" else (cmp_px - k)
+        pct = dist / cmp_px * 100.0
+        if dist > 0:
+            head, sub, col = f"₹{dist:,.2f} ({pct:.1f}%)", "OTM", "#d29922"
+            tip = f"Stock still has to move ₹{dist:,.2f} ({pct:.1f}%) {'up' if row.get('direction') == 'CE' else 'down'} to reach the strike."
+        else:
+            head, sub, col = f"₹{-dist:,.2f} ({-pct:.1f}%)", "ITM", "#3fb950"
+            tip = f"Strike is already in the money by ₹{-dist:,.2f} ({-pct:.1f}%)."
+        return (f'<span style="color:{col};cursor:help;white-space:nowrap;" title="{html.escape(tip)}">{head}</span>'
+                f'<div style="font-size:11px;font-weight:400;color:var(--muted);">{sub}</div>')
+
     def _fmt_entry_locked(row):
         # Locked entry premium with the IST time the trade was entered
         # underneath (time only, as in Last Seen). entry_triggered_at is a UTC ISO stamp.
@@ -4986,6 +5067,8 @@ def _dore_options_active_plans_table_html(df: pd.DataFrame) -> str:
     # the Status column carried now shows as a dimmed row + row tooltip.
     headers = [
         ("Symbol", ""), ("Direction", ""), ("Strike", ""),
+        ("CMP", "Live stock price and day change (quote up to about 30 s old)"),
+        ("To Strike", "How far the stock still has to move, in the plan's direction, to reach the strike (OTM), or by how much the strike is already in the money (ITM)"),
         ("Strike Status", "Where the plan is: ACTIVE (entry triggered), ENTRY (entry conditions ready / premium in the entry zone), WAITING (valid, not at entry yet)."),
         ("Confidence Score", "DORE confidence_score (latest seen / at activation)"),
         ("Strike PCR", ""),
@@ -5007,6 +5090,8 @@ def _dore_options_active_plans_table_html(df: pd.DataFrame) -> str:
             f'<td style="font-weight:700;">{_tv_link(r.get("symbol", "—"))}</td>',
             f'<td style="color:{dir_color};font-weight:700;">{_fmt_text(direction)}</td>',
             f'<td>{_tv_option_link(r.get("symbol", ""), direction, r.get("strike"), r.get("expiry", ""))}</td>',
+            f'<td>{_fmt_cmp(r)}</td>',
+            f'<td>{_fmt_to_strike(r)}</td>',
             f'<td>{_fmt_strike_status(r)}</td>',
             f'<td>{_fmt_confidence(r)}</td>',
             f'<td{conflict_title} style="{"cursor:help;" if conflict_title else ""}">{_fmt_pcr(r)}</td>',

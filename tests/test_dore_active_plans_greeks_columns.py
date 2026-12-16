@@ -190,7 +190,7 @@ def _headers(html_):
 
 def test_columns_are_exactly_the_requested_set_in_order_without_source_or_status():
     h = _headers(sc._dore_options_active_plans_table_html(_df()))
-    assert h == ["Symbol", "Direction", "Strike", "Strike Status", "Confidence Score", "Strike PCR", "Expected Stock Move",
+    assert h == ["Symbol", "Direction", "Strike", "CMP", "To Strike", "Strike Status", "Confidence Score", "Strike PCR", "Expected Stock Move",
                  "IV", "Theta", "Gamma", "Blast", "Last Known Premium",
                  "Entry (Locked)", "Stop Loss", "Target 1", "Target 2", "P&L", "Last Seen",
                  "Days Active", "Expiry"]
