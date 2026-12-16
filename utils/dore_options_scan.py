@@ -59,6 +59,7 @@ from typing import Optional
 import pandas as pd
 
 from utils.pct_change import fresh_pct_chg, to_finite
+from utils.upstox_budget import critical as _upstox_critical
 from utils.dore_options_engine import (
     DoreOptionsSettings, DORE_OPTIONS_DEFAULTS, IVContext,
     compute_dore_trade_plan, rank_recommendations,
@@ -505,7 +506,8 @@ def top_dore_trade_plans(
         if _fetch_fn is None:
             continue
         try:
-            _idx_df = _fetch_fn()
+            with _upstox_critical():   # [2026-12-14] indices run after the stock batch; never starve them
+                _idx_df = _fetch_fn()
             if _idx_df is not None and not _idx_df.empty:
                 ohlcv_map[_idx_sym] = _idx_df
             else:
@@ -547,7 +549,8 @@ def top_dore_trade_plans(
                 futures_ohlcv_map.update(fetch_batch_futures_ohlcv_upstox(stock_symbols))
             for _idx_sym in index_symbols:
                 try:
-                    _fut_idx_df = fetch_futures_ohlcv_upstox(_idx_sym)
+                    with _upstox_critical():   # [2026-12-14] see above
+                        _fut_idx_df = fetch_futures_ohlcv_upstox(_idx_sym)
                     if _fut_idx_df is not None and not _fut_idx_df.empty:
                         futures_ohlcv_map[_idx_sym] = _fut_idx_df
                 except Exception:
@@ -644,8 +647,13 @@ def top_dore_trade_plans(
     _plans_before_indices = len(plans)
     for symbol in index_symbols:
         try:
-            opt = fetch_oi_resistance(symbol) or None
-            _process(symbol, live_pool[symbol], opt)
+            # [2026-12-14] CRITICAL priority for the index chain / expiry / quote calls (and anything
+            # compute_dore_trade_plan() itself fetches for the index). The stock batch above uses the
+            # bulk budget; indices are last in the cycle, so under the shared per-30-minute budget
+            # they were the first thing refused -> no index plan, silently.
+            with _upstox_critical():
+                opt = fetch_oi_resistance(symbol) or None
+                _process(symbol, live_pool[symbol], opt)
         except Exception:
             logger.exception("[dore_options_scan] %s (index) failed — skipping this cycle", symbol)
             rejections.append(DoreRejection(symbol, "Exception", "Unhandled error — see logs"))
@@ -769,7 +777,10 @@ def compute_dore_technical_plans(cfg: Optional[DoreOptionsSettings] = None,
             # falls back to its legacy-kwarg defaults, the exact same
             # defaults run_scanner() itself falls back to when no UI
             # settings dict has been saved yet.
-            index_rows = _build_index_scan_rows()
+            # [2026-12-14] CRITICAL priority: 3 indices cost a handful of calls, and they must not
+            # be refused by the bulk budget the ~157-stock batch just used up (see upstox_budget).
+            with _upstox_critical():
+                index_rows = _build_index_scan_rows()
             for sym, row in index_rows.items():
                 live_pool[sym] = row
         except Exception:
