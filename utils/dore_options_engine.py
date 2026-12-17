@@ -1519,7 +1519,7 @@ class GreeksQuote:
             return "theta_exceeds_premium"
         return None
 
-    def validate(self, dir_: str, premium: Optional[float]) -> dict:
+    def validate(self, dir_: str, premium: Optional[float], spot: Optional[float] = None) -> dict:
         """[2026-12-14] Structured validation for LIVE Greeks (check() is untouched and still what
         mint-time qualification uses). Returns
             {"ok": bool, "status": "valid" | "invalid" | "incomplete",
@@ -1531,7 +1531,11 @@ class GreeksQuote:
         Difference from check(): a near-zero delta (< 0.01) is a WARNING here, not a rejection, because
         a far-OTM contract legitimately decays below it after entry; a tiny positive theta (<= 1% of
         premium) is a warning; IV outside the plausible range is dropped (as from_chain_row does) with a
-        warning, and the other Greeks are kept. NaN, +/-inf and non-numeric values are errors."""
+        warning, and the other Greeks are kept. NaN, +/-inf and non-numeric values are errors.
+        Finite-but-absurd magnitudes are errors too (a finite 1e12 Gamma is as corrupt as an infinite
+        one): a 1 IV-point move cannot change a premium by more than the premium (vega <= premium) nor
+        exceed 1% of spot; delta cannot change by more than 25 over a 1% stock move (gamma*spot*0.01);
+        without spot, |gamma| > 100 is rejected. Milder versions of each only warn."""
         errors, warnings, missing = [], [], []
         clean = {}
         for k in ("delta", "gamma", "theta", "vega"):
@@ -1557,6 +1561,8 @@ class GreeksQuote:
             iv_out = OptionChainSnapshot._sane_iv(self.iv)
             if iv_out is None:
                 warnings.append("iv_out_of_range")
+            elif iv_out < 1.0:
+                warnings.append("iv_very_low")
         if missing:
             errors.append("incomplete")
         if len(clean) == 4 and not any(e.startswith(("nonfinite_", "invalid_")) for e in errors):
@@ -1571,6 +1577,24 @@ class GreeksQuote:
                 errors.append("gamma_negative")
             if vg < 0:
                 errors.append("vega_negative")
+            # plausibility ceilings (finite garbage), see docstring
+            sp = spot if (isinstance(spot, (int, float)) and not isinstance(spot, bool)
+                          and math.isfinite(spot) and spot > 0) else None
+            if sp is not None:
+                g1pct = gm * sp * 0.01
+                if g1pct > 25.0:
+                    errors.append("gamma_implausible")
+                elif g1pct > 2.0:
+                    warnings.append("gamma_high")
+                if vg > 0.01 * sp:
+                    errors.append("vega_implausible")
+            elif gm > 100.0:
+                errors.append("gamma_implausible")
+            if premium and premium > 0:
+                if vg > premium and "vega_implausible" not in errors:
+                    errors.append("vega_implausible")
+                elif vg > 0.5 * premium:
+                    warnings.append("vega_high")
             if th > 0:
                 if premium and th <= 0.01 * premium:
                     warnings.append("theta_positive_small")
@@ -1587,7 +1611,7 @@ class GreeksQuote:
                 "missing": missing, "quote": quote}
 
 
-def validate_raw_greeks(raw, dir_: str, premium: Optional[float]) -> Optional[dict]:
+def validate_raw_greeks(raw, dir_: str, premium: Optional[float], spot: Optional[float] = None) -> Optional[dict]:
     """[2026-12-14] GreeksQuote.validate() for an unsanitised mapping ({delta, gamma, theta, vega, iv},
     as the live refresh carries it). None when `raw` is not a mapping or carries no Greek at all;
     otherwise the validate() result. Values are NOT coerced: NaN / inf / strings reach validate()
@@ -1597,7 +1621,9 @@ def validate_raw_greeks(raw, dir_: str, premium: Optional[float]) -> Optional[di
     q = GreeksQuote(**{k: raw.get(k) for k in ("delta", "gamma", "theta", "vega", "iv")})
     if not q.has_any:
         return None
-    return q.validate(dir_, premium)
+    if spot is None:
+        spot = raw.get("chain_spot")     # carried by the live quote when the chain row had it
+    return q.validate(dir_, premium, spot)
 
 
 def estimate_premium_scenario(
@@ -1849,6 +1875,67 @@ def attribute_scenario(premium: float, g: "GreeksQuote", spot_move: float, days:
     }
 
 
+# [2026-12-14] When is "vega stays constant" a safe assumption for an IV-shift scenario?
+# Calibrated on a 20,416-scenario grid (calls and puts, 0-15% ITM/OTM, 2-30 DTE, IV 15-70%, 1-3 day holds,
+# stock moves -1..+2 sigma, IV shifts +-2/+-5 pts) against full Black-Scholes repricing, measuring
+# |vega*shift - true vega effect| as % of entry premium (scripts/greeks_reachability_validation.py):
+#   ok          47% of scenarios, 97.4% of them within 10% of premium, 0.1% worse than 25%
+#   warning     middle band
+#   unreliable  conservative: ~22% of these are actually off by >10%, the rest are caught as a precaution
+# Features: rel = |shift| / IV; mny = |ln(K/S)| / (IV*sqrt(T)) (how many sigmas OTM/ITM); tfrac = hold/DTE;
+# mv = |stock move| in hold-window sigmas. Constant vega fails because vega itself moves with IV (volga:
+# worst where the option is 1-2 sigma out of the money), with the stock (vanna) and with time.
+VEGA_REL_OK, VEGA_REL_BAD, VEGA_MNY_OK, VEGA_MV_OK, VEGA_TFRAC_OK = 0.15, 0.20, 1.0, 1.0, 0.6
+
+
+def vega_reliability(shift_pts: float, iv_pts: Optional[float], mny_sd: Optional[float],
+                     tfrac: Optional[float], move_sigma: float = 1.0) -> tuple:
+    """("ok" | "warning" | "unreliable", reason) for the constant-vega term of an IV-shift scenario."""
+    if not shift_pts:
+        return "ok", "IV flat: no vega term"
+    if not iv_pts or iv_pts <= 0 or mny_sd is None or tfrac is None:
+        return "warning", "expiry or IV unknown: constant vega not cross-checked"
+    rel = abs(shift_pts) / iv_pts
+    if rel > VEGA_REL_BAD:
+        return "unreliable", f"IV shift is {rel:.0%} of IV: vega changes materially over the move (volga)"
+    if rel > VEGA_REL_OK and (1.0 <= mny_sd < 2.2):
+        return "unreliable", "option is 1-2 sigma out of the money: vega is highly convex in IV"
+    if rel > VEGA_REL_OK and abs(move_sigma) > VEGA_MV_OK:
+        return "unreliable", "large stock move combined with a large IV shift: vega drifts with the stock (vanna)"
+    if rel > VEGA_REL_OK:
+        return "warning", f"IV shift is {rel:.0%} of IV: constant-vega estimate is approximate"
+    if mny_sd > VEGA_MNY_OK:
+        return "warning", "option is more than 1 sigma out of the money: vega is sensitive here"
+    if tfrac > VEGA_TFRAC_OK:
+        return "warning", "hold covers most of the remaining life: vega decays through the hold"
+    return "ok", ""
+
+
+def _bs_required_move(target: float, strike: float, spot: float, dir_: str, years_after: float,
+                      vol_after: float, sigma_hold: float, max_sigma: float = 8.0) -> Optional[float]:
+    """Smallest thesis-direction stock move x >= 0 (INR) at which the FULL Black-Scholes premium after the
+    hold (years_after left, vol_after) reaches `target`. 0 if it is already there; None if not reachable
+    within max_sigma hold-window sigmas. Used to cross-check the linear reachability, never as a probability."""
+    sgn = 1.0 if dir_ == CE else -1.0
+
+    def f(x):
+        return _bs_price(spot + sgn * x, strike, years_after, vol_after, dir_) - target
+
+    if f(0.0) >= 0.0:
+        return 0.0
+    hi = max_sigma * sigma_hold
+    if hi <= 0 or f(hi) < 0.0:
+        return None
+    lo = 0.0
+    for _ in range(60):
+        mid = 0.5 * (lo + hi)
+        lo, hi = (mid, hi) if f(mid) < 0.0 else (lo, mid)
+    return 0.5 * (lo + hi)
+
+
+REACH_DIV_WARN_SIGMA, REACH_DIV_BAD_SIGMA = 0.25, 0.50
+
+
 def _reach_for_shift(delta_abs: float, gamma: float, vega: float, theta_cost: float, sigma_hold: float,
                      premium: float, t1: Optional[float], t2: Optional[float], shift: float) -> dict:
     """Required thesis-direction underlying move (INR and hold-window sigmas, delta+gamma terms) to
@@ -1901,6 +1988,33 @@ def iv_sensitivity(premium: float, g: "GreeksQuote", *, strike: float, spot: flo
                "premium_stall": stall["final_premium"], "pct_stall": stall["final_change_pct"],
                "method": fav["method"], "reliable": fav["reliable"],
                **_reach_for_shift(abs(g.delta), g.gamma, g.vega, theta_cost, sigma_hold, premium, t1, t2, s_)}
+        # constant-vega reliability (rule, calibrated offline) + measured divergence from full BS
+        mny = (abs(math.log(strike / spot)) / ((g.iv / 100.0) * math.sqrt(cal_days / 365.0))
+               if (cal_days and g.iv and strike > 0 and spot > 0) else None)
+        lvl, why = vega_reliability(s_, g.iv, mny, (hold_days / cal_days) if cal_days else None, move_sigma)
+        row["taylor_minus_bs_fav"] = (fav["taylor_premium"] - fav["bs_reprice"]["premium"]) if fav["bs_reprice"] else None
+        if yrs_after is not None and g.iv:
+            vol_after = max(g.iv / 100.0 + s_ / 100.0, 0.01)
+            div = 0.0
+            for name, tgt in (("be", premium), ("t1", t1), ("t2", t2)):
+                if tgt is None:
+                    continue
+                mv = _bs_required_move(tgt, strike, spot, dir_, yrs_after, vol_after, sigma_hold)
+                key = "be_move" if name == "be" else f"{name}_move"
+                row[f"{name}_sigma_req_bs" if name != "be" else "be_sigma_bs"] = (mv / sigma_hold) if (mv is not None and sigma_hold > 0) else None
+                lin = row.get(key)
+                if mv is not None and lin is not None and sigma_hold > 0:
+                    div = max(div, abs(lin - mv) / sigma_hold)
+                elif mv is None and lin is not None:
+                    div = max(div, float("inf"))      # linear says reachable, full repricing says not within 8 sigma
+            row["reach_div_sigma"] = div
+            if div > REACH_DIV_BAD_SIGMA and lvl != "unreliable":
+                lvl, why = "unreliable", f"linear vs full Black-Scholes required move differ by {div:.2f} sigma"
+            elif div > REACH_DIV_WARN_SIGMA and lvl == "ok":
+                lvl, why = "warning", f"linear vs full Black-Scholes required move differ by {div:.2f} sigma"
+        else:
+            row["reach_div_sigma"] = None
+        row["vega_reliability"], row["vega_reason"] = lvl, why
         if s_ == 0.0:
             flat = row
         rows.append(row)
@@ -2146,7 +2260,9 @@ def evaluate_candidate_greeks(
                               settings=settings)
         _out["iv_scen"] = [{"s": r_["shift_pts"], "fav_pct": round(r_["pct_fav"], 1) if r_["pct_fav"] is not None else None,
                             "stall_pct": round(r_["pct_stall"], 1) if r_["pct_stall"] is not None else None,
-                            "m": r_["method"]} for r_ in _ivs]
+                            "m": r_["method"],
+                            "vr": {"ok": "ok", "warning": "warn", "unreliable": "unrel"}[r_["vega_reliability"]]}
+                           for r_ in _ivs]
     except _SkipSensitivity:
         _out["attrib"] = _out["iv_scen"] = None
     except Exception:

@@ -27,8 +27,8 @@ from __future__ import annotations
 import math
 import os
 from dataclasses import dataclass
-from datetime import datetime, timezone
-from typing import Mapping, Optional
+from datetime import date, datetime, timezone
+from typing import Iterable, Mapping, Optional
 
 FRESH, AGING, STALE, INVALID, UNAVAILABLE = "FRESH", "AGING", "STALE", "INVALID", "UNAVAILABLE"
 
@@ -108,6 +108,158 @@ def fmt_age(seconds: Optional[float]) -> str:
     if s < 5400:
         return f"{round(s / 60)}m"
     return f"{s / 3600:.1f}h"
+
+
+# ── contract identity: never attach live Greeks to the wrong option ───────────────
+_EXPIRY_FORMATS = ("%Y-%m-%d", "%d-%m-%Y", "%d/%m/%Y", "%Y/%m/%d", "%d-%b-%Y", "%d%b%Y", "%d %b %Y",
+                   "%d-%B-%Y", "%Y%m%d")
+
+
+def normalize_expiry(v) -> Optional[str]:
+    """Any common expiry representation -> 'YYYY-MM-DD', or None when it cannot be read with certainty.
+    Accepts date / datetime / pandas Timestamp, ISO strings with or without a time part, and the
+    dd-mm-yyyy, dd-Mon-yyyy and yyyymmdd forms. An ambiguous or unparseable value is None, never a guess."""
+    if v is None or isinstance(v, bool):
+        return None
+    if isinstance(v, datetime):
+        return v.date().isoformat()
+    if isinstance(v, date):
+        return v.isoformat()
+    if hasattr(v, "to_pydatetime"):            # pandas Timestamp without importing pandas
+        try:
+            return v.to_pydatetime().date().isoformat()
+        except Exception:
+            return None
+    if not isinstance(v, str):
+        return None
+    t = v.strip()
+    if not t:
+        return None
+    if len(t) > 10 and t[4:5] == "-" and t[7:8] == "-":      # 2026-12-29T00:00:00[+05:30] / '2026-12-29 00:00:00'
+        t = t[:10]
+    for fmt in _EXPIRY_FORMATS:
+        try:
+            return datetime.strptime(t, fmt).date().isoformat()
+        except ValueError:
+            continue
+    return None
+
+
+def contract_key(symbol, direction, strike, expiry) -> Optional[tuple]:
+    """(SYMBOL, 'CE'|'PE', strike to 2 decimals, 'YYYY-MM-DD'), or None when ANY part is missing or
+    unreadable. Two plans on one stock differ by strike, direction or expiry, so all four must match."""
+    if not isinstance(symbol, str) or not symbol.strip():
+        return None
+    d = str(direction).strip().upper() if direction is not None else ""
+    if d not in ("CE", "PE"):
+        return None
+    k = _num(strike)
+    if k is None or k <= 0:
+        return None
+    e = normalize_expiry(expiry)
+    if e is None:
+        return None
+    return (symbol.strip().upper(), d, round(k, 2), e)
+
+
+def _record_key(rec: Mapping) -> Optional[tuple]:
+    strike = (rec.get("primary") or {}).get("strike") if isinstance(rec.get("primary"), Mapping) else None
+    if strike is None:
+        strike = rec.get("strike")
+    return contract_key(rec.get("symbol"), rec.get("direction"), strike, rec.get("expiry"))
+
+
+def index_live_records(records: Optional[Iterable[Mapping]]) -> dict:
+    """Index the live-state snapshot's rows by contract. Rules that keep Greeks on the right contract:
+      * a row whose symbol / direction / strike / expiry cannot be read is not indexed (counted in `unkeyed`);
+      * several rows for the same contract are fine only if their raw Greeks agree (or all but one carry
+        none); rows that disagree make the contract AMBIGUOUS and it is not matched at all.
+    Returns {"by_key": {key: row}, "ambiguous": {key}, "unkeyed": n, "n": rows}."""
+    by_key, seen, ambiguous, unkeyed, n = {}, {}, set(), 0, 0
+    for rec in (records or []):
+        if not isinstance(rec, Mapping):
+            continue
+        n += 1
+        k = _record_key(rec)
+        if k is None:
+            unkeyed += 1
+            continue
+        g = rec.get("live_greeks")
+        sig = None if not isinstance(g, Mapping) else tuple(
+            (f, g.get(f)) for f in ("delta", "gamma", "theta", "vega", "iv"))
+        if k in by_key:
+            prev = seen[k]
+            if sig is not None and prev is not None and sig != prev:
+                ambiguous.add(k)
+            elif prev is None and sig is not None:      # prefer the row that carries Greeks
+                by_key[k], seen[k] = rec, sig
+        else:
+            by_key[k], seen[k] = rec, sig
+    for k in ambiguous:
+        by_key.pop(k, None)
+    return {"by_key": by_key, "ambiguous": ambiguous, "unkeyed": unkeyed, "n": n}
+
+
+# Outcomes of the LATEST refresh attempt, as far as the cached live-state snapshot can tell
+OK, OK_WARN, REJECTED, NO_GREEKS, NO_RECORD, AMBIGUOUS, CACHE_STALE, CACHE_MISSING = (
+    "OK", "OK_WITH_WARNINGS", "REJECTED", "NO_GREEKS_IN_CHAIN", "NO_MATCHING_RECORD", "AMBIGUOUS_RECORD",
+    "CACHE_STALE", "CACHE_UNAVAILABLE")
+
+
+def refresh_status(row: Mapping, index: Optional[dict], snapshot_at, now: Optional[datetime] = None, *,
+                   validator=None, config: GreeksMonitorConfig = DEFAULT_CONFIG) -> dict:
+    """Last ATTEMPTED refresh vs last SUCCESSFUL refresh, for one plan.
+
+      last_success_at : row["live_greeks_at"]  -- when valid Greeks were last STORED (the stored values
+                        are always the last good ones; a failed refresh never replaces them)
+      attempted_at    : when the live-state snapshot itself was last produced (every 60 s while the
+                        scheduler runs). Not per-plan: the refresh job is a single pass over all plans.
+      outcome         : what that pass found for THIS contract -- see the constants above.
+      reasons/warnings: validation codes for the latest read, when there was one.
+
+    A snapshot older than the stale threshold says nothing reliable about the latest attempt, so the
+    outcome is CACHE_STALE and no per-contract claim is made from it. `validator(raw, direction, premium)`
+    is injected (dore_options_engine.validate_raw_greeks) to keep this module free of engine imports."""
+    now = now or datetime.now(timezone.utc)
+    att = parse_ts(snapshot_at)
+    out = {"last_success_at": row.get("live_greeks_at") or None,
+           "attempted_at": att.isoformat() if att else None,
+           "attempt_age_s": max(0.0, (now - att).total_seconds()) if att else None,
+           "outcome": CACHE_MISSING, "reasons": [], "warnings": [], "detail": ""}
+    if index is None or att is None:
+        out["detail"] = "live-state snapshot unavailable"
+        return out
+    if out["attempt_age_s"] > config.stale_after_s:
+        out["outcome"], out["detail"] = CACHE_STALE, f"live-state snapshot is {fmt_age(out['attempt_age_s'])} old"
+        return out
+    key = contract_key(row.get("symbol"), row.get("direction"), row.get("strike"), row.get("expiry"))
+    if key is None:
+        out["outcome"], out["detail"] = NO_RECORD, "plan contract could not be identified"
+        return out
+    if key in index.get("ambiguous", ()):
+        out["outcome"], out["detail"] = AMBIGUOUS, "conflicting live records for this contract; none used"
+        return out
+    rec = index.get("by_key", {}).get(key)
+    if rec is None:
+        out["outcome"], out["detail"] = NO_RECORD, "no live-state record for this contract in the latest snapshot"
+        return out
+    raw = rec.get("live_greeks")
+    if not isinstance(raw, Mapping) or not any(_num(raw.get(f)) is not None or raw.get(f) is not None
+                                               for f in ("delta", "gamma", "theta", "vega", "iv")):
+        out["outcome"], out["detail"] = NO_GREEKS, "the option chain carried no Greeks for this contract"
+        return out
+    res = validator(raw, row.get("direction"), _num(row.get("last_premium"))) if validator else None
+    out["matched_key"] = key
+    out["read"] = {f: raw.get(f) for f in ("delta", "gamma", "theta", "vega", "iv")}    # the matched contract's raw read
+    if res is None:
+        out["outcome"], out["detail"] = NO_GREEKS, "the option chain carried no Greeks for this contract"
+    elif res["errors"]:
+        out["outcome"], out["reasons"] = REJECTED, list(res["errors"])
+        out["warnings"] = list(res["warnings"])
+    else:
+        out["outcome"] = OK_WARN if res["warnings"] else OK
+        out["warnings"] = list(res["warnings"])
+    return out
 
 
 # ── entry vs live ─────────────────────────────────────────────────────────────
@@ -201,14 +353,38 @@ def describe_reasons(codes) -> list:
 
 
 # ── per-position view ─────────────────────────────────────────────────────────
+def live_label(fr: Mapping) -> str:
+    """Column heading for the live values. Only a FRESH read is called "Live": anything older says so."""
+    st, age = fr.get("status"), fmt_age(fr.get("age_s"))
+    if st == FRESH:
+        return "Live"
+    if st == AGING:
+        return f"Live ({age} old)"
+    if st == STALE:
+        return f"Last good read ({age} ago)"
+    if st == INVALID:
+        return "Live (invalid)"
+    return "Live (none)"
+
+
+_REFRESH_WORDS = {
+    OK: "", OK_WARN: "", REJECTED: "Latest refresh REJECTED", NO_GREEKS: "Latest refresh: chain carried no Greeks",
+    NO_RECORD: "Latest refresh: no matching live-state record for this contract",
+    AMBIGUOUS: "Latest refresh: conflicting live records, none used",
+    CACHE_STALE: "Latest refresh status unknown: live-state snapshot is stale",
+    CACHE_MISSING: "Latest refresh status unknown: live-state snapshot unavailable",
+}
+
+
 def position_view(row: Mapping, now: Optional[datetime] = None, *,
-                  latest_read: Optional[Mapping] = None,
+                  latest_read: Optional[Mapping] = None, refresh: Optional[Mapping] = None,
                   config: GreeksMonitorConfig = DEFAULT_CONFIG) -> dict:
     """Everything the Greeks detail needs for one active plan, from its Active Plans row.
 
-    `latest_read`: optional result of validating the MOST RECENT live read (dore_options_engine.
-    validate_raw_greeks), used only to show why a refresh was refused. The stored last-good values are
-    never replaced by it. Never substitutes live values for the historical mint / entry snapshots."""
+    `refresh`: refresh_status() result (last attempted vs last successful refresh and the latest outcome).
+    `latest_read` (older, still supported): a validate_raw_greeks() result for the latest read.
+    Neither replaces the stored last-good values, and live values never stand in for the historical mint /
+    entry snapshots. Values older than the stale threshold are labelled as such, never as current."""
     mint = {"delta": row.get("greeks_delta_at_mint"), "gamma": row.get("greeks_gamma_at_mint"),
             "theta": row.get("greeks_theta_at_mint"), "vega": row.get("greeks_vega_at_mint"),
             "iv": row.get("greeks_iv_at_mint")}
@@ -220,7 +396,21 @@ def position_view(row: Mapping, now: Optional[datetime] = None, *,
     fr = freshness(row.get("live_greeks_at"), now, has_values=has_live, config=config)
     rows = compare(mint, entry, live)
     warnings = []
-    if latest_read is not None:
+    if refresh is not None:
+        w = _REFRESH_WORDS.get(refresh.get("outcome"), "")
+        if refresh.get("outcome") == REJECTED:
+            w += ": " + "; ".join(describe_reasons(refresh.get("reasons"))) + (
+                ". Showing the last good read." if has_live else ".")
+        elif w and refresh.get("detail"):
+            # the outcome wording already names the problem; the detail only adds the specifics
+            w = {CACHE_STALE: "Latest refresh status unknown: ", CACHE_MISSING: "Latest refresh status unknown: ",
+                 NO_GREEKS: "Latest refresh: ", NO_RECORD: "Latest refresh: ",
+                 AMBIGUOUS: "Latest refresh: "}.get(refresh.get("outcome"), w + " ") + refresh["detail"]
+        if w:
+            warnings.append(w)
+        if refresh.get("outcome") == OK_WARN:
+            warnings.append("Latest refresh: " + "; ".join(describe_reasons(refresh.get("warnings"))))
+    elif latest_read is not None:
         if latest_read.get("errors"):
             warnings.append("Latest refresh rejected: " + "; ".join(describe_reasons(latest_read["errors"]))
                             + (". Showing the last good read." if has_live else "."))
@@ -231,10 +421,13 @@ def position_view(row: Mapping, now: Optional[datetime] = None, *,
         warnings.append("Entry Greeks not captured: " + (", ".join(describe_reasons([chk])) if chk != "no_live_greeks"
                                                          else "the chain carried no Greeks at entry"))
     if fr["status"] == STALE:
-        warnings.append("Live Greeks are stale (" + fr["reason"] + ").")
+        warnings.append("Live Greeks are stale (" + fr["reason"] + "); figures below are the last good read, not current.")
+    interp = interpret(rows) if has_live else []
+    if interp and fr["status"] != FRESH:
+        interp = [f"As of the last good read ({fmt_age(fr.get('age_s'))} ago): " + interp[0]] + interp[1:]
     return {
-        "rows": rows, "interpretation": interpret(rows) if has_live else [],
-        "freshness": fr, "warnings": warnings,
+        "rows": rows, "interpretation": interp, "live_label": live_label(fr),
+        "freshness": fr, "warnings": warnings, "refresh": dict(refresh) if refresh else None,
         "mint": mint, "entry": entry, "live": live,
         "entry_at": row.get("greeks_entry_at") or None, "live_at": row.get("live_greeks_at") or None,
         "has_entry": any(_num(v) is not None for v in entry.values()),

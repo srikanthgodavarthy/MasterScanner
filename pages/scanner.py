@@ -5183,10 +5183,13 @@ def _dore_greeks_detail_html(row: dict, view: dict, sens: dict | None, sens_note
             f'<span style="color:var(--muted);font-weight:400;">exp {html.escape(str(row.get("expiry") or ""))}</span> '
             f'<span style="color:{col};font-weight:700;border:1px solid {col};border-radius:8px;padding:0 6px;'
             f'font-size:11px;margin-left:6px;" title="{html.escape(fr.get("reason") or "")}">{name}</span></div>')
+    rf = view.get("refresh") or {}
+    att = (f'{html.escape(str(rf.get("attempted_at") or "unknown"))} ({_gm_fmt_age(rf.get("attempt_age_s"))} ago)'
+           if rf.get("attempted_at") else "unknown")
     meta = (f'<div style="font-size:11px;color:var(--muted);margin-bottom:4px;">'
             f'Entry snapshot: {html.escape(str(view["entry_at"] or "not captured"))} · '
-            f'last good live read: {html.escape(str(view["live_at"] or "none"))}'
-            f' · data age {age}</div>')
+            f'last <b>successful</b> live read: {html.escape(str(view["live_at"] or "none"))} (age {age}) · '
+            f'last <b>attempted</b> refresh: {att}</div>')
     warn = "".join(f'<div style="font-size:11px;color:#d29922;">⚠ {html.escape(w)}</div>' for w in view["warnings"])
     trs = []
     for r in view["rows"]:
@@ -5195,14 +5198,19 @@ def _dore_greeks_detail_html(row: dict, view: dict, sens: dict | None, sens_note
                    f'<td class="col-num">{_gd_fmt(r["entry"], r["key"])}</td>'
                    f'<td class="col-num">{_gd_fmt(r["live"], r["key"])}</td>'
                    f'<td class="col-num">{_gd_change_cell(r)}</td></tr>')
-    greeks_tbl = ('<table class="ap-table"><thead><tr><th>Metric</th><th>At Mint</th><th>At Entry</th>'
-                  '<th>Live</th><th>Change</th></tr></thead><tbody>' + "".join(trs) + "</tbody></table>")
+    _stale = fr["status"] in ("STALE", "INVALID", "UNAVAILABLE")
+    greeks_tbl = ('<table class="ap-table"' + (' style="opacity:.85"' if _stale else "") + '><thead><tr><th>Metric</th><th>At Mint</th><th>At Entry</th>'
+                  f'<th style="color:{col}">{html.escape(view["live_label"])}</th><th>Change vs entry</th></tr></thead><tbody>'
+                  + "".join(trs) + "</tbody></table>")
     interp = ("<ul style='margin:4px 0 0 16px;font-size:12px;'>" + "".join(f"<li>{html.escape(t)}</li>" for t in view["interpretation"])
               + "</ul><div style='font-size:10px;color:var(--muted);'>Diagnostics only: not a buy or sell signal.</div>"
               if view["interpretation"] else "")
     out = [head, meta, warn, greeks_tbl, interp]
 
     if sens and sens.get("ok"):
+        if view.get("has_live") and fr["status"] in ("STALE", "INVALID"):
+            out.append(f'<div style="font-size:11px;color:#f85149;margin-top:6px;">Scenarios below use Greeks from the last good read '
+                       f'({age} ago) with the current premium and stock price: treat them as approximate.</div>')
         sc = sens["scenarios"]
         names = (("favourable", "Stock +1σ, IV flat"), ("stall", "Stock flat, IV flat"), ("adverse", "Stock −1σ, IV down"))
 
@@ -5234,19 +5242,29 @@ def _dore_greeks_detail_html(row: dict, view: dict, sens: dict | None, sens_note
         for r in sens["iv_table"]:
             lab = "IV flat" if r["iv_flat"] else f'IV {r["shift_pts"]:+g} pts'
             sg = lambda v: "—" if v is None else f"{v:.2f}σ"
+            rel = r.get("vega_reliability", "ok")
+            relc = {"ok": "#3fb950", "warning": "#d29922", "unreliable": "#f85149"}.get(rel, "#8b949e")
+            reltxt = {"ok": "ok", "warning": "approx.", "unreliable": "unreliable"}.get(rel, rel)
+            div = r.get("reach_div_sigma")
+            divtxt = "—" if div is None else ("&gt;8σ" if div == float("inf") else f"{div:.2f}σ")
             ivr.append(f"<tr><td>{lab}</td><td class='col-num'>{_gd_money(r['premium_fav'], signed=False)}"
                        f" <span style='color:var(--muted)'>({r['pct_fav']:+.0f}%)</span></td>"
                        f"<td class='col-num'>{_gd_money(r['premium_stall'], signed=False)}</td>"
                        f"<td class='col-num'>{_gd_money(r['diff_vs_flat_fav']) if not r['iv_flat'] else '—'}</td>"
                        f"<td class='col-num'>{sg(r.get('be_sigma'))}</td><td class='col-num'>{sg(r.get('t1_sigma_req'))}</td>"
                        f"<td class='col-num'>{sg(r.get('t2_sigma_req'))}</td>"
-                       f"<td class='col-num'>{_gd_money(r['theta_cost'], signed=False)}</td></tr>")
+                       f"<td class='col-num'>{_gd_money(r['theta_cost'], signed=False)}</td>"
+                       f"<td class='col-num' title=\"{html.escape(r.get('vega_reason') or '')}\" style=\"color:{relc}\">{reltxt}</td>"
+                       f"<td class='col-num'>{divtxt}</td></tr>")
         out.append('<div style="margin-top:8px;font-weight:600;font-size:12px;">IV sensitivity — hypothetical shifts, not forecasts</div>'
                    '<table class="ap-table"><thead><tr><th>Scenario</th><th>Premium, stock +1σ</th><th>Premium, stock flat</th>'
-                   '<th>Shift effect</th><th>Break-even</th><th>To T1</th><th>To T2</th><th>Theta cost</th></tr></thead><tbody>'
+                   '<th>Shift effect</th><th>Break-even</th><th>To T1</th><th>To T2</th><th>Theta cost</th>'
+                   '<th>Constant-vega</th><th>vs full BS</th></tr></thead><tbody>'
                    + "".join(ivr) + "</tbody></table>"
                    '<div style="font-size:10px;color:var(--muted);">Required stock move in hold-window standard deviations '
-                   '(σ). A distance, not a probability, and not a statement that a target is reachable.</div>')
+                   '(σ). A distance, not a probability, and not a statement that a target is reachable. '
+                   '"vs full BS" is how far the linear required move is from a full Black-Scholes repricing; '
+                   'constant-vega is flagged when vega itself would move materially.</div>')
     elif sens_note:
         out.append(f'<div style="font-size:11px;color:var(--muted);margin-top:6px;">Scenarios unavailable: {html.escape(sens_note)}</div>')
     return '<div style="border-top:1px solid var(--border,#30363d);padding-bottom:6px;">' + "".join(out) + "</div>"
@@ -5270,24 +5288,21 @@ def _render_dore_greeks_detail(active_rows: list) -> None:
             quotes = _dore_underlying_quotes(tuple(sorted({str(r.get("symbol")).upper() for r in active_rows})))
         except Exception:
             quotes = {}
-        latest = {}
+        from utils.greeks_monitor import index_live_records, refresh_status
+        index, snap_at = None, None
         try:
             from utils.scan_state import load_snapshot_payload_cached
-            for lr in ((load_snapshot_payload_cached("dore_live_state") or {}).get("live_state") or []):
-                if isinstance(lr, dict) and lr.get("live_greeks") is not None:
-                    latest[(str(lr.get("symbol")), lr.get("direction"), round(float((lr.get("primary") or {}).get("strike") or lr.get("strike") or 0), 2), str(lr.get("expiry")))] = lr
+            _payload = load_snapshot_payload_cached("dore_live_state") or {}
+            index = index_live_records(_payload.get("live_state") or [])
+            snap_at = (_payload.get("diagnostics") or {}).get("last_refresh_timestamp")
         except Exception:
-            latest = {}
+            index, snap_at = None, None
         with st.expander(f"📐 Greeks detail — mint / entry / live ({len(active_rows)})", expanded=False):
             st.caption("Per-option-unit figures. Live values are the last successful read from the 60 s option-chain refresh; "
                        "a failed read never replaces them. Entry values are frozen at the first clean read after entry.")
             for r in active_rows:
-                key = (str(r.get("symbol")), r.get("direction"), round(float(r.get("strike") or 0), 2), str(r.get("expiry")))
-                lr = latest.get(key)
-                latest_read = None
-                if lr is not None:
-                    latest_read = validate_raw_greeks(lr.get("live_greeks"), r.get("direction"), r.get("last_premium"))
-                view = position_view(r, latest_read=latest_read)
+                refresh = refresh_status(r, index, snap_at, validator=validate_raw_greeks)
+                view = position_view(r, refresh=refresh)
                 g_src = view["live"] if view["has_live"] else (view["entry"] if view["has_entry"] else None)
                 sens, note = None, ""
                 if g_src is None:
