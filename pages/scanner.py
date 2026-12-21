@@ -5246,7 +5246,9 @@ def _dore_greeks_detail_html(row: dict, view: dict, sens: dict | None, sens_note
             relc = {"ok": "#3fb950", "warning": "#d29922", "unreliable": "#f85149"}.get(rel, "#8b949e")
             reltxt = {"ok": "ok", "warning": "approx.", "unreliable": "unreliable"}.get(rel, rel)
             div = r.get("reach_div_sigma")
-            divtxt = "—" if div is None else ("&gt;8σ" if div == float("inf") else f"{div:.2f}σ")
+            bst = r.get("reach_bs_status")
+            divtxt = ("n/a" if bst == "unevaluable" else "below price floor" if bst == "domain_limited"
+                      else "—" if div is None else ("&gt;8σ" if div == float("inf") else f"{div:.2f}σ"))
             ivr.append(f"<tr><td>{lab}</td><td class='col-num'>{_gd_money(r['premium_fav'], signed=False)}"
                        f" <span style='color:var(--muted)'>({r['pct_fav']:+.0f}%)</span></td>"
                        f"<td class='col-num'>{_gd_money(r['premium_stall'], signed=False)}</td>"

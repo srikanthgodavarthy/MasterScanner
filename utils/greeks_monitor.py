@@ -26,11 +26,13 @@ from __future__ import annotations
 
 import math
 import os
+import re
 from dataclasses import dataclass
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from typing import Iterable, Mapping, Optional
 
 FRESH, AGING, STALE, INVALID, UNAVAILABLE = "FRESH", "AGING", "STALE", "INVALID", "UNAVAILABLE"
+SKEW_TOLERANCE_S = 60.0     # a stamp up to this far ahead of "now" is treated as now; further ahead is INVALID
 
 GREEK_KEYS = ("delta", "gamma", "theta", "vega", "iv")
 
@@ -88,7 +90,13 @@ def freshness(last_ok_at, now: Optional[datetime] = None, *, has_values: bool = 
     if not has_values or t is None:
         return {"status": UNAVAILABLE, "age_s": None, "last_ok_at": t.isoformat() if t else None,
                 "reason": "no live Greeks stored yet" if not has_values else "no refresh timestamp"}
-    age = max(0.0, (now - t).total_seconds())
+    raw_age = (now - t).total_seconds()
+    if raw_age < -SKEW_TOLERANCE_S:
+        # A timestamp from the future is not "fresh": it means clock skew or a timezone error, and the age
+        # cannot be known. (Used to be clamped to age 0 and shown as FRESH.)
+        return {"status": INVALID, "age_s": None, "last_ok_at": t.isoformat(), "skew_s": -raw_age,
+                "reason": f"timestamp is {fmt_age(-raw_age)} in the future (clock skew or wrong timezone)"}
+    age = max(0.0, raw_age)
     base = {"age_s": age, "last_ok_at": t.isoformat()}
     if valid is False:
         return {**base, "status": INVALID, "reason": "stored values fail validation"}
@@ -111,37 +119,68 @@ def fmt_age(seconds: Optional[float]) -> str:
 
 
 # ── contract identity: never attach live Greeks to the wrong option ───────────────
-_EXPIRY_FORMATS = ("%Y-%m-%d", "%d-%m-%Y", "%d/%m/%Y", "%Y/%m/%d", "%d-%b-%Y", "%d%b%Y", "%d %b %Y",
-                   "%d-%B-%Y", "%Y%m%d")
+# [2026-12-14 review F1] Expiry parsing is STRICT and fails closed. The only accepted string forms:
+#   2026-12-29                    ISO date, zero-padded, exactly 10 characters
+#   2026-12-29T15:30[:SS[.ffffff]][Z|+HH:MM]  (also with a space instead of 'T')   ISO timestamp
+#   29-12-2026                    dd-mm-yyyy, zero-padded
+#   29-Dec-2026 / 29Dec2026       dd-Mon-yyyy / ddMonyyyy (English month abbreviation, any case)
+#   20261229                      yyyymmdd
+# Anything else -- trailing characters, out-of-range time parts, slash dates (dd/mm vs mm/dd is ambiguous),
+# non-padded fields, NUL bytes -- is None. Leading/trailing whitespace is the only thing trimmed.
+_IST = timezone(timedelta(hours=5, minutes=30))
+_RE_ISO_DATE = re.compile(r"\d{4}-\d{2}-\d{2}")
+_RE_ISO_TS = re.compile(r"\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}(:\d{2}(\.\d{1,6})?)?(Z|[+-]\d{2}:\d{2})?")
+_RE_DMY = re.compile(r"\d{2}-\d{2}-\d{4}")
+_RE_DMONY = re.compile(r"\d{2}-?[A-Za-z]{3}-?\d{4}")
+_RE_YMD8 = re.compile(r"\d{8}")
+
+
+def _date_of(d: datetime) -> str:
+    """Calendar date of a datetime. A timezone-aware value is converted to IST first: NSE expiries are
+    IST dates, so 2026-12-28 20:00 UTC is the 29th. A naive value is read as written."""
+    if d.tzinfo is not None:
+        d = d.astimezone(_IST)
+    return d.date().isoformat()
 
 
 def normalize_expiry(v) -> Optional[str]:
-    """Any common expiry representation -> 'YYYY-MM-DD', or None when it cannot be read with certainty.
-    Accepts date / datetime / pandas Timestamp, ISO strings with or without a time part, and the
-    dd-mm-yyyy, dd-Mon-yyyy and yyyymmdd forms. An ambiguous or unparseable value is None, never a guess."""
+    """Expiry -> 'YYYY-MM-DD', or None when it cannot be read with certainty (fail-closed; see the format
+    list above). Also accepts date / datetime / pandas Timestamp objects (NaT -> None); tz-aware values are
+    converted to IST before the date is taken. Never guesses, never truncates."""
     if v is None or isinstance(v, bool):
         return None
+    try:
+        if v != v:                              # NaN / pandas NaT (NaT is a datetime subclass, so check first)
+            return None
+    except Exception:
+        return None
     if isinstance(v, datetime):
-        return v.date().isoformat()
+        return _date_of(v)
     if isinstance(v, date):
         return v.isoformat()
     if hasattr(v, "to_pydatetime"):            # pandas Timestamp without importing pandas
         try:
-            return v.to_pydatetime().date().isoformat()
+            d = v.to_pydatetime()
         except Exception:
             return None
+        return _date_of(d) if isinstance(d, datetime) else None
     if not isinstance(v, str):
         return None
     t = v.strip()
-    if not t:
+    try:
+        if _RE_ISO_DATE.fullmatch(t):
+            return datetime.strptime(t, "%Y-%m-%d").date().isoformat()
+        if _RE_ISO_TS.fullmatch(t):
+            return _date_of(datetime.fromisoformat(t.replace("Z", "+00:00")))
+        if _RE_DMY.fullmatch(t):
+            return datetime.strptime(t, "%d-%m-%Y").date().isoformat()
+        if _RE_DMONY.fullmatch(t):
+            t2 = re.sub(r"(?<=\d)-?(?=[A-Za-z])|(?<=[A-Za-z])-?(?=\d)", "-", t)        # 29Dec2026 -> 29-Dec-2026
+            return datetime.strptime(t2, "%d-%b-%Y").date().isoformat()
+        if _RE_YMD8.fullmatch(t):
+            return datetime.strptime(t, "%Y%m%d").date().isoformat()
+    except ValueError:
         return None
-    if len(t) > 10 and t[4:5] == "-" and t[7:8] == "-":      # 2026-12-29T00:00:00[+05:30] / '2026-12-29 00:00:00'
-        t = t[:10]
-    for fmt in _EXPIRY_FORMATS:
-        try:
-            return datetime.strptime(t, fmt).date().isoformat()
-        except ValueError:
-            continue
     return None
 
 
@@ -201,9 +240,9 @@ def index_live_records(records: Optional[Iterable[Mapping]]) -> dict:
 
 
 # Outcomes of the LATEST refresh attempt, as far as the cached live-state snapshot can tell
-OK, OK_WARN, REJECTED, NO_GREEKS, NO_RECORD, AMBIGUOUS, CACHE_STALE, CACHE_MISSING = (
+OK, OK_WARN, REJECTED, NO_GREEKS, NO_RECORD, AMBIGUOUS, CACHE_STALE, CACHE_MISSING, QUOTE_UNAVAILABLE = (
     "OK", "OK_WITH_WARNINGS", "REJECTED", "NO_GREEKS_IN_CHAIN", "NO_MATCHING_RECORD", "AMBIGUOUS_RECORD",
-    "CACHE_STALE", "CACHE_UNAVAILABLE")
+    "CACHE_STALE", "CACHE_UNAVAILABLE", "QUOTE_UNAVAILABLE")
 
 
 def refresh_status(row: Mapping, index: Optional[dict], snapshot_at, now: Optional[datetime] = None, *,
@@ -229,6 +268,10 @@ def refresh_status(row: Mapping, index: Optional[dict], snapshot_at, now: Option
     if index is None or att is None:
         out["detail"] = "live-state snapshot unavailable"
         return out
+    if (att - now).total_seconds() > SKEW_TOLERANCE_S:
+        out["attempt_age_s"] = None
+        out["detail"] = f"live-state snapshot timestamp is {fmt_age((att - now).total_seconds())} in the future (clock skew)"
+        return out
     if out["attempt_age_s"] > config.stale_after_s:
         out["outcome"], out["detail"] = CACHE_STALE, f"live-state snapshot is {fmt_age(out['attempt_age_s'])} old"
         return out
@@ -244,9 +287,19 @@ def refresh_status(row: Mapping, index: Optional[dict], snapshot_at, now: Option
         out["outcome"], out["detail"] = NO_RECORD, "no live-state record for this contract in the latest snapshot"
         return out
     raw = rec.get("live_greeks")
-    if not isinstance(raw, Mapping) or not any(_num(raw.get(f)) is not None or raw.get(f) is not None
-                                               for f in ("delta", "gamma", "theta", "vega", "iv")):
-        out["outcome"], out["detail"] = NO_GREEKS, "the option chain carried no Greeks for this contract"
+    has_greeks = isinstance(raw, Mapping) and any(raw.get(f) is not None
+                                                  for f in ("delta", "gamma", "theta", "vega", "iv"))
+    if not has_greeks:
+        if "current_premium" not in rec:
+            out["outcome"], out["detail"] = NO_GREEKS, "no Greeks in the live record (quote status not recorded)"
+        elif _num(rec.get("current_premium")) is None:
+            # no premium either: the option quote itself was not obtained. That is a failed / refused /
+            # unresolved request, which says nothing about whether the exchange supplies Greeks.
+            out["outcome"] = QUOTE_UNAVAILABLE
+            out["detail"] = ("no option quote was obtained for this contract (request failed, was refused by "
+                             "the Upstox request budget, or the contract could not be resolved)")
+        else:
+            out["outcome"], out["detail"] = NO_GREEKS, "the option chain carried no Greeks for this contract"
         return out
     res = validator(raw, row.get("direction"), _num(row.get("last_premium"))) if validator else None
     out["matched_key"] = key
@@ -370,6 +423,7 @@ def live_label(fr: Mapping) -> str:
 _REFRESH_WORDS = {
     OK: "", OK_WARN: "", REJECTED: "Latest refresh REJECTED", NO_GREEKS: "Latest refresh: chain carried no Greeks",
     NO_RECORD: "Latest refresh: no matching live-state record for this contract",
+    QUOTE_UNAVAILABLE: "Latest refresh: no option quote obtained",
     AMBIGUOUS: "Latest refresh: conflicting live records, none used",
     CACHE_STALE: "Latest refresh status unknown: live-state snapshot is stale",
     CACHE_MISSING: "Latest refresh status unknown: live-state snapshot unavailable",
@@ -404,7 +458,7 @@ def position_view(row: Mapping, now: Optional[datetime] = None, *,
         elif w and refresh.get("detail"):
             # the outcome wording already names the problem; the detail only adds the specifics
             w = {CACHE_STALE: "Latest refresh status unknown: ", CACHE_MISSING: "Latest refresh status unknown: ",
-                 NO_GREEKS: "Latest refresh: ", NO_RECORD: "Latest refresh: ",
+                 NO_GREEKS: "Latest refresh: ", NO_RECORD: "Latest refresh: ", QUOTE_UNAVAILABLE: "Latest refresh: ",
                  AMBIGUOUS: "Latest refresh: "}.get(refresh.get("outcome"), w + " ") + refresh["detail"]
         if w:
             warnings.append(w)
@@ -422,6 +476,8 @@ def position_view(row: Mapping, now: Optional[datetime] = None, *,
                                                          else "the chain carried no Greeks at entry"))
     if fr["status"] == STALE:
         warnings.append("Live Greeks are stale (" + fr["reason"] + "); figures below are the last good read, not current.")
+    elif fr["status"] == INVALID:
+        warnings.append("Live Greeks age cannot be trusted: " + fr["reason"] + ".")
     interp = interpret(rows) if has_live else []
     if interp and fr["status"] != FRESH:
         interp = [f"As of the last good read ({fmt_age(fr.get('age_s'))} ago): " + interp[0]] + interp[1:]

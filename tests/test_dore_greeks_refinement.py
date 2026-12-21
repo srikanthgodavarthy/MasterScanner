@@ -114,7 +114,7 @@ def test_each_plan_gets_exactly_its_own_contract_even_with_look_alikes(sym, d, k
     assert rf["outcome"] == gm.OK and rf["read"]["delta"] == want
 
 
-@pytest.mark.parametrize("plan_expiry", ["2026-12-29", "29-12-2026", "29/12/2026", "29-Dec-2026", "29Dec2026",
+@pytest.mark.parametrize("plan_expiry", ["2026-12-29", "29-12-2026", "29-Dec-2026", "29Dec2026",
                                           "20261229", "2026-12-29T00:00:00", "2026-12-29 00:00:00+05:30",
                                           date(2026, 12, 29), datetime(2026, 12, 29, 15, 30)])
 def test_expiry_formatting_differences_still_match_the_same_contract(plan_expiry):

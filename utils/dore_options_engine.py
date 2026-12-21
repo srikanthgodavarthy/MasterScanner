@@ -1834,17 +1834,19 @@ def attribute_scenario(premium: float, g: "GreeksQuote", spot_move: float, days:
     `method` says which of the two `final_premium` is: "bs" when Taylor is unreliable (gamma share of the
     delta+gamma move above max_gamma_share) or prefer_bs, else "taylor". `reliable` is that gamma-share
     test (Taylor's own validity)."""
-    floor = _approx_intrinsic(float(strike), float(spot) + spot_move, dir_) \
-        if (strike is not None and spot is not None and dir_ in (CE, PE)) else 0.0
+    s1 = (float(spot) + spot_move) if spot is not None else None
+    price_ok = s1 is None or s1 > 0.0          # [review F2] a stock price <= 0 is outside the model's domain
+    floor = _approx_intrinsic(float(strike), max(s1, 0.0), dir_) \
+        if (strike is not None and s1 is not None and dir_ in (CE, PE)) else 0.0
     r = estimate_premium_scenario(premium, g, spot_move, days, iv_shift_pts, floor)
     contrib = {"delta": r["delta_pnl"], "gamma": r["gamma_pnl"], "theta": r["theta_pnl"], "vega": r["vega_pnl"]}
     pre_change = contrib["delta"] + contrib["gamma"] + contrib["theta"] + contrib["vega"]
     pre_premium = premium + pre_change
     den = abs(contrib["delta"]) + contrib["gamma"]
     gamma_share = (contrib["gamma"] / den) if den > 0 else 0.0
-    reliable = bool(gamma_share <= max_gamma_share)
+    reliable = bool(gamma_share <= max_gamma_share) and price_ok
     bs = None
-    if None not in (strike, spot) and dir_ in (CE, PE) and vol_pct and vol_pct > 0 and years_after_hold is not None:
+    if price_ok and None not in (strike, spot) and dir_ in (CE, PE) and vol_pct and vol_pct > 0 and years_after_hold is not None:
         px = _bs_price(float(spot) + spot_move, float(strike), max(float(years_after_hold), 0.0),
                        max(vol_pct / 100.0 + iv_shift_pts / 100.0, 0.01), dir_)
         bs = {"premium": px, "change": px - premium, "taylor_minus_bs": r["premium"] - px}
@@ -1870,6 +1872,7 @@ def attribute_scenario(premium: float, g: "GreeksQuote", spot_move: float, days:
         "final_change_pct": _pct(final - premium),
         "method": method,
         "reliable": reliable,
+        "price_domain_ok": price_ok,
         "gamma_share": gamma_share,
         "units": ATTRIBUTION_UNITS,
     }
@@ -1911,26 +1914,60 @@ def vega_reliability(shift_pts: float, iv_pts: Optional[float], mny_sd: Optional
     return "ok", ""
 
 
-def _bs_required_move(target: float, strike: float, spot: float, dir_: str, years_after: float,
-                      vol_after: float, sigma_hold: float, max_sigma: float = 8.0) -> Optional[float]:
-    """Smallest thesis-direction stock move x >= 0 (INR) at which the FULL Black-Scholes premium after the
-    hold (years_after left, vol_after) reaches `target`. 0 if it is already there; None if not reachable
-    within max_sigma hold-window sigmas. Used to cross-check the linear reachability, never as a probability."""
+BS_MIN_PRICE_FRAC = 0.01     # the solver never prices a stock below 1% of today's spot (and never <= 0)
+BS_SOLVER_ITERS = 60         # bisection: interval / 2**60, far below any displayed precision
+
+
+def _bs_required_move_ex(target: float, strike: float, spot: float, dir_: str, years_after: float,
+                         vol_after: float, sigma_hold: float, max_sigma: float = 8.0) -> dict:
+    """[review F2] Smallest thesis-direction stock move x >= 0 (INR) at which the FULL Black-Scholes premium
+    after the hold (years_after left, vol_after) reaches `target`. Returns an explicit outcome, never an
+    exception and never a number that implies an impossible stock price:
+
+        {"status": "ok",             "move": x}     crossing found inside the valid price domain
+        {"status": "already",        "move": 0.0}   target is already met with no move
+        {"status": "unreachable",    "move": None}  not reached within max_sigma hold-window sigmas
+        {"status": "domain_limited", "move": None}  not reached before the stock price hits the floor
+                                                    (puts: the search stops at BS_MIN_PRICE_FRAC * spot,
+                                                    so a stock price <= 0 is never evaluated)
+        {"status": "unevaluable",    "move": None, "reason": ...}  inputs are not a valid BS problem
+
+    `_bs_price` is never called with a non-positive stock price: calls only ever move up, and the put
+    search is capped at spot * (1 - BS_MIN_PRICE_FRAC). Used to cross-check the linear reachability;
+    a distance, never a probability."""
+    vals = (target, strike, spot, years_after, vol_after, sigma_hold)
+    if any(isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v) for v in vals):
+        return {"status": "unevaluable", "move": None, "reason": "non-numeric or non-finite input"}
+    if dir_ not in (CE, PE):
+        return {"status": "unevaluable", "move": None, "reason": "unknown option type"}
+    if spot <= 0 or strike <= 0 or target <= 0 or vol_after <= 0 or years_after < 0 or sigma_hold <= 0:
+        return {"status": "unevaluable", "move": None, "reason": "non-positive price, strike, target, volatility or sigma"}
     sgn = 1.0 if dir_ == CE else -1.0
 
     def f(x):
         return _bs_price(spot + sgn * x, strike, years_after, vol_after, dir_) - target
 
     if f(0.0) >= 0.0:
-        return 0.0
-    hi = max_sigma * sigma_hold
-    if hi <= 0 or f(hi) < 0.0:
-        return None
+        return {"status": "already", "move": 0.0}
+    hi, limited = max_sigma * sigma_hold, False
+    if dir_ == PE:
+        cap = spot * (1.0 - BS_MIN_PRICE_FRAC)
+        if hi > cap:
+            hi, limited = cap, True
+    if f(hi) < 0.0:
+        return {"status": "domain_limited" if limited else "unreachable", "move": None}
     lo = 0.0
-    for _ in range(60):
+    for _ in range(BS_SOLVER_ITERS):
         mid = 0.5 * (lo + hi)
         lo, hi = (mid, hi) if f(mid) < 0.0 else (lo, mid)
-    return 0.5 * (lo + hi)
+    return {"status": "ok", "move": 0.5 * (lo + hi)}
+
+
+def _bs_required_move(target: float, strike: float, spot: float, dir_: str, years_after: float,
+                      vol_after: float, sigma_hold: float, max_sigma: float = 8.0) -> Optional[float]:
+    """The move from _bs_required_move_ex() when there is one (0.0 if already met), else None."""
+    r = _bs_required_move_ex(target, strike, spot, dir_, years_after, vol_after, sigma_hold, max_sigma)
+    return r["move"] if r["status"] in ("ok", "already") else None
 
 
 REACH_DIV_WARN_SIGMA, REACH_DIV_BAD_SIGMA = 0.25, 0.50
@@ -1995,25 +2032,38 @@ def iv_sensitivity(premium: float, g: "GreeksQuote", *, strike: float, spot: flo
         row["taylor_minus_bs_fav"] = (fav["taylor_premium"] - fav["bs_reprice"]["premium"]) if fav["bs_reprice"] else None
         if yrs_after is not None and g.iv:
             vol_after = max(g.iv / 100.0 + s_ / 100.0, 0.01)
-            div = 0.0
+            div, worst = 0.0, "ok"
+            rank = {"ok": 0, "already": 0, "unreachable": 1, "domain_limited": 2, "unevaluable": 3}
             for name, tgt in (("be", premium), ("t1", t1), ("t2", t2)):
                 if tgt is None:
                     continue
-                mv = _bs_required_move(tgt, strike, spot, dir_, yrs_after, vol_after, sigma_hold)
+                res = _bs_required_move_ex(tgt, strike, spot, dir_, yrs_after, vol_after, sigma_hold)
+                mv, st_ = res["move"], res["status"]
                 key = "be_move" if name == "be" else f"{name}_move"
-                row[f"{name}_sigma_req_bs" if name != "be" else "be_sigma_bs"] = (mv / sigma_hold) if (mv is not None and sigma_hold > 0) else None
+                skey = "be_sigma_bs" if name == "be" else f"{name}_sigma_req_bs"
+                row[skey] = (mv / sigma_hold) if (mv is not None and sigma_hold > 0) else None
+                row[f"{name}_bs_status"] = st_
+                if rank[st_] > rank[worst]:
+                    worst = st_
                 lin = row.get(key)
                 if mv is not None and lin is not None and sigma_hold > 0:
                     div = max(div, abs(lin - mv) / sigma_hold)
-                elif mv is None and lin is not None:
-                    div = max(div, float("inf"))      # linear says reachable, full repricing says not within 8 sigma
-            row["reach_div_sigma"] = div
-            if div > REACH_DIV_BAD_SIGMA and lvl != "unreliable":
-                lvl, why = "unreliable", f"linear vs full Black-Scholes required move differ by {div:.2f} sigma"
-            elif div > REACH_DIV_WARN_SIGMA and lvl == "ok":
-                lvl, why = "warning", f"linear vs full Black-Scholes required move differ by {div:.2f} sigma"
+                elif st_ in ("unreachable", "domain_limited") and lin is not None:
+                    div = max(div, float("inf"))      # linear says reachable; full repricing says it is not, in the valid price domain
+            row["reach_bs_status"] = "ok" if worst == "already" else worst
+            if worst == "unevaluable":
+                row["reach_div_sigma"] = None
+                lvl, why = "unreliable", "Black-Scholes cross-check unevaluable for this scenario"
+            else:
+                row["reach_div_sigma"] = div
+                if worst == "domain_limited":
+                    lvl, why = "unreliable", "target not reachable before the stock price floor: linear and full repricing cannot be compared"
+                elif div > REACH_DIV_BAD_SIGMA and lvl != "unreliable":
+                    lvl, why = "unreliable", f"linear vs full Black-Scholes required move differ by {div:.2f} sigma"
+                elif div > REACH_DIV_WARN_SIGMA and lvl == "ok":
+                    lvl, why = "warning", f"linear vs full Black-Scholes required move differ by {div:.2f} sigma"
         else:
-            row["reach_div_sigma"] = None
+            row["reach_div_sigma"], row["reach_bs_status"] = None, None
         row["vega_reliability"], row["vega_reason"] = lvl, why
         if s_ == 0.0:
             flat = row
