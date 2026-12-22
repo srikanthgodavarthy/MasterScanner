@@ -24,6 +24,7 @@ theta INR/day per option unit, vega INR per IV point per option unit, IV in perc
 """
 from __future__ import annotations
 
+import logging
 import math
 import os
 import re
@@ -52,6 +53,8 @@ class GreeksMonitorConfig:
         stale = _f("GREEKS_STALE_AFTER_S", 300.0)
         return GreeksMonitorConfig(stale_after_s=stale, fresh_within_s=min(_f("GREEKS_FRESH_WITHIN_S", 120.0), stale))
 
+
+logger = logging.getLogger(__name__)
 
 DEFAULT_CONFIG = GreeksMonitorConfig()
 
@@ -405,6 +408,77 @@ def describe_reasons(codes) -> list:
     return [txt.get(c, str(c)) for c in (codes or [])]
 
 
+# ── unreadable stored values ──────────────────────────────────────────────────
+_SET_LABEL = {"mint": "At-mint", "entry": "At-entry", "live": "Live"}
+
+
+def _unreadable(v) -> Optional[str]:
+    """Why a STORED value cannot be read as a number, or None when it can be, or when it is simply
+    missing. Missing (None, or NaN, which is how a pandas row carries SQL NULL) is not an error: it
+    shows as a dash. What this flags is a value that IS there but unusable -- text, a bool, +/-inf --
+    which must never pass for a valid-looking zero or blank."""
+    if v is None:
+        return None
+    if isinstance(v, bool):
+        return "not a number"
+    try:
+        f = float(v)
+    except (TypeError, ValueError):
+        return "not a number"
+    if f != f:
+        return None
+    return None if math.isfinite(f) else "not a finite number"
+
+
+def field_issues(mint: Mapping, entry: Mapping, live: Mapping, row: Mapping) -> list:
+    """Stored Greeks / timestamps that are present but unreadable, one dict each:
+    {"set": mint|entry|live, "key": delta|...|timestamp, "problem": str}. Display-only: the values are
+    left as they are (they read as missing in the table), this only says WHY a cell is empty."""
+    out = []
+    for name, vals in (("mint", mint), ("entry", entry), ("live", live)):
+        for k in GREEK_KEYS:
+            why = _unreadable((vals or {}).get(k))
+            if why:
+                out.append({"set": name, "key": k, "problem": why})
+    for name, col in (("entry", "greeks_entry_at"), ("live", "live_greeks_at")):
+        v = row.get(col)
+        if v not in (None, "") and not (isinstance(v, float) and v != v) and parse_ts(v) is None:
+            out.append({"set": name, "key": "timestamp", "problem": "timestamp could not be read"})
+    return out
+
+
+def describe_issue(i: Mapping) -> str:
+    label = _SET_LABEL.get(i.get("set"), str(i.get("set")))
+    what = "timestamp" if i.get("key") == "timestamp" else _LABELS.get(i.get("key"), str(i.get("key"))).split(" (")[0]
+    return f"{label} {what} could not be interpreted ({i.get('problem')}); the other values are shown normally."
+
+
+def _refresh_warnings(refresh, latest_read, has_live) -> list:
+    """Wording for the latest refresh outcome (or the older latest_read form)."""
+    out = []
+    if refresh is not None:
+        w = _REFRESH_WORDS.get(refresh.get("outcome"), "")
+        if refresh.get("outcome") == REJECTED:
+            w += ": " + "; ".join(describe_reasons(refresh.get("reasons"))) + (
+                ". Showing the last good read." if has_live else ".")
+        elif w and refresh.get("detail"):
+            # the outcome wording already names the problem; the detail only adds the specifics
+            w = {CACHE_STALE: "Latest refresh status unknown: ", CACHE_MISSING: "Latest refresh status unknown: ",
+                 NO_GREEKS: "Latest refresh: ", NO_RECORD: "Latest refresh: ", QUOTE_UNAVAILABLE: "Latest refresh: ",
+                 AMBIGUOUS: "Latest refresh: "}.get(refresh.get("outcome"), w + " ") + refresh["detail"]
+        if w:
+            out.append(w)
+        if refresh.get("outcome") == OK_WARN:
+            out.append("Latest refresh: " + "; ".join(describe_reasons(refresh.get("warnings"))))
+    elif latest_read is not None:
+        if latest_read.get("errors"):
+            out.append("Latest refresh rejected: " + "; ".join(describe_reasons(latest_read["errors"]))
+                            + (". Showing the last good read." if has_live else "."))
+        elif latest_read.get("warnings"):
+            out.append("Latest refresh: " + "; ".join(describe_reasons(latest_read["warnings"])))
+    return out
+
+
 # ── per-position view ─────────────────────────────────────────────────────────
 def live_label(fr: Mapping) -> str:
     """Column heading for the live values. Only a FRESH read is called "Live": anything older says so."""
@@ -450,26 +524,17 @@ def position_view(row: Mapping, now: Optional[datetime] = None, *,
     fr = freshness(row.get("live_greeks_at"), now, has_values=has_live, config=config)
     rows = compare(mint, entry, live)
     warnings = []
-    if refresh is not None:
-        w = _REFRESH_WORDS.get(refresh.get("outcome"), "")
-        if refresh.get("outcome") == REJECTED:
-            w += ": " + "; ".join(describe_reasons(refresh.get("reasons"))) + (
-                ". Showing the last good read." if has_live else ".")
-        elif w and refresh.get("detail"):
-            # the outcome wording already names the problem; the detail only adds the specifics
-            w = {CACHE_STALE: "Latest refresh status unknown: ", CACHE_MISSING: "Latest refresh status unknown: ",
-                 NO_GREEKS: "Latest refresh: ", NO_RECORD: "Latest refresh: ", QUOTE_UNAVAILABLE: "Latest refresh: ",
-                 AMBIGUOUS: "Latest refresh: "}.get(refresh.get("outcome"), w + " ") + refresh["detail"]
-        if w:
-            warnings.append(w)
-        if refresh.get("outcome") == OK_WARN:
-            warnings.append("Latest refresh: " + "; ".join(describe_reasons(refresh.get("warnings"))))
-    elif latest_read is not None:
-        if latest_read.get("errors"):
-            warnings.append("Latest refresh rejected: " + "; ".join(describe_reasons(latest_read["errors"]))
-                            + (". Showing the last good read." if has_live else "."))
-        elif latest_read.get("warnings"):
-            warnings.append("Latest refresh: " + "; ".join(describe_reasons(latest_read["warnings"])))
+    try:
+        issues = field_issues(mint, entry, live, row)
+    except Exception:
+        issues = []
+    warnings.extend(describe_issue(i) for i in issues)
+    try:
+        warnings.extend(_refresh_warnings(refresh, latest_read, has_live))
+    except Exception:
+        logger.warning("[greeks_monitor] refresh outcome could not be interpreted", exc_info=True)
+        warnings.append("Latest refresh status could not be interpreted.")
+    chk = row.get("greeks_entry_check")
     chk = row.get("greeks_entry_check")
     if chk and not any(_num(v) is not None for v in entry.values()):
         warnings.append("Entry Greeks not captured: " + (", ".join(describe_reasons([chk])) if chk != "no_live_greeks"
@@ -483,7 +548,7 @@ def position_view(row: Mapping, now: Optional[datetime] = None, *,
         interp = [f"As of the last good read ({fmt_age(fr.get('age_s'))} ago): " + interp[0]] + interp[1:]
     return {
         "rows": rows, "interpretation": interp, "live_label": live_label(fr),
-        "freshness": fr, "warnings": warnings, "refresh": dict(refresh) if refresh else None,
+        "freshness": fr, "warnings": warnings, "issues": issues, "refresh": dict(refresh) if refresh else None,
         "mint": mint, "entry": entry, "live": live,
         "entry_at": row.get("greeks_entry_at") or None, "live_at": row.get("live_greeks_at") or None,
         "has_entry": any(_num(v) is not None for v in entry.values()),
