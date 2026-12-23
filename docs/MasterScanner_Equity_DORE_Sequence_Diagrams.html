@@ -1,0 +1,211 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MasterScanner — Equity Scanner & DORE Sequence Diagrams</title>
+<style>
+:root{--ink:#172033;--muted:#5d687b;--line:#d9e0ea;--panel:#f7f9fc;--blue:#eaf2ff;--green:#eaf7ef;--amber:#fff5df}
+*{box-sizing:border-box}body{margin:0;background:#eef2f7;color:var(--ink);font:15px/1.55 Inter,Segoe UI,Arial,sans-serif}
+main{max-width:1180px;margin:28px auto;padding:0 22px 50px}.hero,.section,.note{background:#fff;border:1px solid var(--line);border-radius:14px;padding:22px 24px;margin:0 0 18px;box-shadow:0 2px 10px rgba(20,35,60,.04)}
+h1{font-size:30px;line-height:1.2;margin:0 0 8px}h2{font-size:22px;margin:0 0 8px}h3{font-size:16px;margin:18px 0 6px}.sub{color:var(--muted);margin:0}.eyebrow{font-size:12px;font-weight:700;letter-spacing:.09em;text-transform:uppercase;color:#47648e;margin-bottom:8px}
+.pills{display:flex;gap:8px;flex-wrap:wrap;margin-top:14px}.pill{font-size:12px;border-radius:20px;padding:4px 10px;background:var(--blue);color:#214c88}.pill.green{background:var(--green);color:#24623b}
+.diagram{overflow-x:auto;border:1px solid var(--line);border-radius:10px;background:#fff;padding:14px;margin-top:14px}.mermaid{min-width:700px;text-align:center}.mermaid svg{max-width:100%;height:auto}
+.callout{border-left:4px solid #477bd1;background:var(--panel);padding:12px 15px;margin:14px 0;border-radius:4px;color:#354258}.warn{border-left-color:#d69b27;background:var(--amber)}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(230px,1fr));gap:12px;margin-top:14px}.tile{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:13px}.tile b{display:block;margin-bottom:4px}.small{font-size:13px;color:var(--muted)}code{background:#f0f3f8;padding:2px 5px;border-radius:4px;font-size:.92em}
+ul{padding-left:20px;margin:7px 0}.sources{font-size:13px;color:var(--muted)}
+@media print{body{background:#fff}.hero,.section,.note{box-shadow:none;break-inside:avoid}.diagram{overflow:visible}.mermaid{min-width:0}.section{break-before:page}main{max-width:none;margin:0;padding:0 10mm}}
+</style>
+<script type="module">
+import mermaid from 'https://cdn.jsdelivr.net/npm/mermaid@11/dist/mermaid.esm.min.mjs';
+mermaid.initialize({startOnLoad:true,theme:'base',sequence:{diagramMarginX:18,diagramMarginY:16,actorMargin:38,width:150,height:48,boxMargin:8,messageMargin:28,noteMargin:10,mirrorActors:false,wrap:true},themeVariables:{fontFamily:'Inter, Segoe UI, Arial',fontSize:'14px',primaryColor:'#edf3fc',primaryTextColor:'#172033',primaryBorderColor:'#8ba4c8',lineColor:'#68778d',secondaryColor:'#eff8f1',tertiaryColor:'#fff6e6',actorBkg:'#edf3fc',actorBorder:'#8ba4c8',actorTextColor:'#172033',signalColor:'#45566f',signalTextColor:'#172033',labelBoxBkgColor:'#f5f7fb',labelBoxBorderColor:'#b9c5d5',noteBkgColor:'#fff6df',noteBorderColor:'#d7b65e',noteTextColor:'#514323'}});
+</script>
+</head>
+<body><main>
+<header class="hero">
+<div class="eyebrow">Technical architecture · Source review</div>
+<h1>MasterScanner: Equity Scanner & DORE</h1>
+<p class="sub">Readable sequence diagrams showing the production execution paths, data handoffs, scheduling boundaries and persistence points.</p>
+<div class="pills"><span class="pill">Equity scan: 5-minute cycle</span><span class="pill green">DORE live refresh: 60 seconds</span><span class="pill">Source-aligned · 23 Dec 2026</span></div>
+<div class="callout warn"><b>Important distinction:</b> DORE Stage 1 is invoked inline from the live-scanner cycle after the designated F&amp;O batch. DORE Stage 2 is a separate 60-second scheduled refresh. The separate DORE 2.0 index engine is not the same pipeline as the Scanner page's options-plan engine.</div>
+</header>
+
+<section class="section">
+<div class="eyebrow">01 · Equity Scanner</div><h2>Equity Scanner — cycle orchestration</h2>
+<p class="sub">The background worker shares one Nifty series and one regime context across batches, merges the results, then publishes the live snapshot. The manual Run Scan path is separate and remains available for on-demand scans.</p>
+<div class="diagram"><pre class="mermaid">
+sequenceDiagram
+    autonumber
+    participant W as Scan Worker
+    participant J as Live Scan Job
+    participant E as Scanner Engine
+    participant M as Market Data
+    participant R as Regime Engine
+    participant S as Snapshot Store
+
+    W->>J: Start 5-minute cycle
+    J->>M: Fetch Nifty history once
+    M-->>J: Nifty close series
+    J->>R: Build regime context (Nifty + VIX)
+    R-->>W: Shared regime context
+    loop Each symbol batch
+        W->>J: Score batch with shared Nifty series
+        J->>E: run_scanner(batch)
+        E->>M: Fetch/cache OHLCV as required
+        M-->>E: Symbol history
+        E-->>W: Raw scored rows
+        W->>R: Apply shared regime context
+        R-->>W: Regime-enriched batch
+        W->>W: Merge batch into cycle result
+    end
+    W->>S: Save live_scanner snapshot
+    S-->>W: Snapshot ID / save status
+    W-->>W: Continue cycle-level enrichments and archive work
+</pre></div>
+<div class="grid">
+<div class="tile"><b>Cadence</b><span class="small">Target interval: 300 seconds. Health checks, market-hours pause, API budget and inter-batch cooldown can affect actual timing.</span></div>
+<div class="tile"><b>Batching</b><span class="small">Background worker uses bounded batches and a persistent scorer pool; it does not rescan all symbols in one monolithic call.</span></div>
+<div class="tile"><b>Data source</b><span class="small">Background scanner calls run_scanner with source="yfinance" and shares the same Nifty series within the cycle.</span></div>
+</div>
+</section>
+
+<section class="section">
+<div class="eyebrow">02 · Equity Scanner</div><h2>Equity Scanner — per-symbol scoring</h2>
+<p class="sub">This diagram isolates the per-symbol path so the scoring logic is not compressed into the orchestration diagram.</p>
+<div class="diagram"><pre class="mermaid">
+sequenceDiagram
+    autonumber
+    participant E as Scanner Engine
+    participant H as OHLCV History
+    participant C as Scoring Core
+    participant V as CV4 Conviction
+    participant O as Scored Row
+
+    E->>H: Get symbol OHLCV + benchmark
+    H-->>E: Price / volume history
+    E->>E: Apply liquidity and data checks
+    E->>C: leadership_prescreen()
+    alt Prescreen rejects and no bypass
+        C-->>E: Reject symbol
+        E-->>O: Prescreen-rejected outcome
+    else Pass, diagnostic mode or open-plan bypass
+        E->>C: build_indicators()
+        C-->>E: Indicator frame
+        E->>C: compute_bar()
+        C-->>E: Technical feature values
+        E->>E: Compute legacy / decision features
+        E->>V: compute_conviction_v4(features, context)
+        V-->>E: CV4 signal class and conviction data
+        E->>E: Assemble score, evidence and diagnostics
+        E-->>O: Scored equity row
+    end
+</pre></div>
+<div class="callout"><b>Reading note:</b> CV4 is the production conviction computation called inside <code>score_stock()</code>. The scanner's row assembly and later regime enrichment are separate from the CV4 calculation itself. SMC-related evidence is part of the broader scoring/evidence path; it should not be mistaken for a separate scheduled scanner.</div>
+</section>
+
+<section class="section">
+<div class="eyebrow">03 · DORE Stage 1</div><h2>DORE — technical plan generation</h2>
+<p class="sub">Runs once during the five-minute live-scanner cycle after the designated F&amp;O batch. It receives the already-scored in-memory pool; it does not need to reload the live_scanner snapshot on this scheduler path.</p>
+<div class="diagram"><pre class="mermaid">
+sequenceDiagram
+    autonumber
+    participant W as Live Scan Worker
+    participant D as DORE Options Scan
+    participant E as DORE Options Engine
+    participant U as Upstox
+    participant I as IV / OI Stores
+    participant S as Snapshot Store
+
+    W->>D: compute_dore_technical_plans(live_pool)
+    D->>D: Filter F&O-eligible equities
+    D->>D: Add missing NIFTY / SENSEX / BANKNIFTY rows
+    loop Each eligible symbol or index
+        D->>E: compute_dore_trade_plan(inputs)
+        E->>E: Build signal and qualification score
+        E->>E: Apply hard-rejection gates
+        alt Rejected
+            E-->>D: Rejection reason
+        else Qualified
+            E->>E: Evaluate EMA momentum and direction
+            opt Futures / structural evidence available
+                E->>U: Obtain futures / market evidence
+                U-->>E: Futures evidence
+            end
+            E->>U: Fetch option chain
+            U-->>E: CE / PE contracts, quotes and chain fields
+            E->>I: Read IV / OI context as applicable
+            I-->>E: IV history / OI evidence
+            E->>E: Validate contract, premium and liquidity
+            E->>E: Evaluate Greeks, POP, targets and risk
+            E-->>D: OptionTradePlan
+        end
+    end
+    D->>D: Rank plans and retain rejection diagnostics
+    D->>S: Save dore_technical_plans snapshot
+    S-->>W: Snapshot save result
+</pre></div>
+<div class="callout"><b>Scope:</b> This is the Scanner page's production options pipeline: <code>dore_options_scan.py</code> calling <code>dore_options_engine.py</code>. The F&amp;O filter is intentional because the equity scanner universe is broader than the listed-derivatives universe.</div>
+</section>
+
+<section class="section">
+<div class="eyebrow">04 · DORE Stage 2</div><h2>DORE — live quote refresh and plan persistence</h2>
+<p class="sub">A separate 60-second scheduled job refreshes exact option contracts. It does not rerun the technical qualification or recompute the equity indicators.</p>
+<div class="diagram"><pre class="mermaid">
+sequenceDiagram
+    autonumber
+    participant T as 60s Scheduler
+    participant L as DORE Live State
+    participant S as Snapshot Store
+    participant DB as Open Plans Store
+    participant U as Upstox Quotes
+    participant P as Plan Persistence
+    participant UI as Scanner UI
+
+    T->>L: refresh_dore_live_state()
+    L->>S: Load dore_technical_plans
+    S-->>L: Latest technical plans + timestamp
+    L->>DB: Load all OPEN DORE plans
+    DB-->>L: Existing open positions / locked fields
+    L->>L: Reject stale technical snapshot (20-minute limit)
+    L->>L: Merge missing OPEN plans as carried-forward
+    loop Each plan needing a live quote
+        L->>U: Fetch quote for exact symbol / leg / strike / expiry
+        U-->>L: LTP, previous close and available Greeks
+        L->>L: Refresh premium, POP, trigger status and live R:R
+        opt Plan passes activation and persistence rules
+            L->>P: Update / promote persistent trade plan
+            P->>DB: Save locked entry / plan state
+            DB-->>P: Save result
+        end
+    end
+    L->>S: Save dore_live_state snapshot
+    S-->>L: Snapshot save result
+    L-->>UI: Latest live plan state
+</pre></div>
+<div class="callout warn"><b>Critical safety behaviour:</b> Open plans are reloaded independently from the technical shortlist. If a plan is missing from the current shortlist, its locked contract details can be carried forward so its live premium can still be refreshed. A stale technical snapshot is not used as a fresh technical read, but this does not stop refresh of existing open plans.</div>
+</section>
+
+<section class="section">
+<div class="eyebrow">05 · Separate engine boundary</div><h2>DORE 2.0 index engine — separate path</h2>
+<p>The repository also contains <code>utils/dore_engine.py</code>, called by <code>utils/index_dore_job.py</code> for NIFTY, SENSEX and BANKNIFTY. It has its own 60-second <code>index_dore</code> scheduled job and persists to the <code>index_dore</code> snapshot.</p>
+<div class="grid">
+<div class="tile"><b>DORE Options pipeline</b><span class="small"><code>dore_options_scan.py</code> → <code>dore_options_engine.py</code> → <code>dore_technical_plans</code> → <code>dore_live_state</code>. This is the Scanner page's options-plan path.</span></div>
+<div class="tile"><b>DORE 2.0 index path</b><span class="small"><code>index_dore_job.py</code> → <code>dore_engine.py</code> → <code>index_dore</code> snapshot. It is separate and its snapshot is not currently read back into the Scanner/Dashboard display.</span></div>
+</div>
+<div class="callout warn"><b>Do not merge these diagrams into one execution chain.</b> The two engines have different inputs, decision stages, persistence targets and current UI wiring.</div>
+</section>
+
+<section class="note">
+<h2>Source files reviewed</h2>
+<p class="sources">Primary implementation references in the uploaded repository:</p>
+<ul class="sources">
+<li><code>scheduler/scan_worker.py</code> — 300-second live scanner loop, F&amp;O batch trigger, 60-second scheduled jobs.</li>
+<li><code>utils/live_scanner_job.py</code> and <code>utils/scanner_engine.py</code> — scanner orchestration and symbol scoring.</li>
+<li><code>utils/scoring_core.py</code> and <code>utils/conviction_score_v1.py</code> — indicator construction and CV4 computation.</li>
+<li><code>utils/regime_engine.py</code> — shared regime context and batch enrichment.</li>
+<li><code>utils/dore_options_scan.py</code> and <code>utils/dore_options_engine.py</code> — production DORE technical-plan generation.</li>
+<li><code>utils/dore_live_state.py</code> and <code>utils/dore_options_persistence.py</code> — live quote refresh and persistent trade-plan state.</li>
+<li><code>utils/index_dore_job.py</code> and <code>utils/dore_engine.py</code> — separate DORE 2.0 index computation.</li>
+</ul>
+<p class="small">Diagrams describe code-level paths inferred from the reviewed source. They do not claim that every external API call succeeds on every cycle or that any signal has proven predictive performance.</p>
+</section>
+</main></body></html>
