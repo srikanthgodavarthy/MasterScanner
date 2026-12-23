@@ -90,3 +90,33 @@ def test_replay_cannot_see_the_plan_date_or_later():
     changed = {s: c.where(c.index < day, c * 3) for s, c in closes.items()}
     a = rotation_as_of(closes, nifty, day)
     assert a and a == rotation_as_of(changed, nifty, day)
+
+
+def test_replay_scores_direction_from_the_plan_date_close():
+    from scripts.eval_sector_rotation import accuracy, cv4_overlap, score_plans
+
+    idx = pd.bdate_range("2025-01-01", periods=320)
+    rng = np.random.default_rng(3)
+    closes = {s: pd.Series(100 * np.cumprod(1 + rng.normal(0, 0.01, 320)), index=idx)
+              for s in ("TCS", "INFY", "WIPRO", "HCLTECH")}
+    day = idx[-10]
+    closes["TCS"].loc[day:] = np.linspace(100, 120, 10)          # rises after the plan date
+    nifty = pd.Series(100 * np.cumprod(1 + rng.normal(0, 0.008, 320)), index=idx)
+    plans = pd.DataFrame({"symbol": ["TCS", "TCS"], "direction": ["CE", "PE"], "created_date": [day, day],
+                          "status": ["TRACKED"] * 2, "entry_locked": [np.nan] * 2, "last_premium": [np.nan] * 2})
+    scored = score_plans(plans, closes, nifty).set_index("direction")
+    assert scored.loc["CE", "hit2"] == 1.0 and scored.loc["PE", "hit2"] == 0.0
+    assert scored["ret"].isna().all()
+    assert len(accuracy(scored.reset_index())) == 4 and cv4_overlap(scored.reset_index())
+
+
+def test_verdict_needs_enough_plans_and_dates():
+    from scripts.eval_sector_rotation import difference_ci
+
+    def data(n):
+        days = pd.bdate_range("2026-01-01", periods=n)
+        return pd.DataFrame({"date": list(days) * 2, "bucket": ["supports"] * n + ["opposes"] * n,
+                             "hit2": [1.0] * n + [0.0] * n})
+
+    assert difference_ci(data(5))["verdict"] == "too few plans"
+    assert difference_ci(data(40))["verdict"] == "better"
