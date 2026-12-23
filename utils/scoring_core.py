@@ -265,7 +265,7 @@ class BarResult:
     fib786:     float = 0.0    # 78.6% retracement — shallow pullback / near-reclaim zone
 
     # ── NEW strength indicators ──────────────────────────────────
-    rs_val:       float = 0.0   # raw RS vs Nifty (5-bar)
+    rs_val:       float = 0.0   # holds rs_composite (1/3/6-month), NOT a 5-bar reading
     adx_val:      float = 0.0   # ADX(14)
     ema20_slope:  float = 0.0   # EMA20[i] - EMA20[i-5], normalised by price
     ema9_bullish: bool  = False  # EMA9 > EMA21 — fast pair, EQ-specific (see eq_trend_alignment)

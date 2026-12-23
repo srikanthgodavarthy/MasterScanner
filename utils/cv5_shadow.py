@@ -31,6 +31,9 @@ from utils.conviction_score_v1 import (
 
 MIN_TURNOVER_RS = 10e7   # 20-bar average traded value, Rs 10 crore
 _LOOKBACK = 252
+# Confirmation bars for recent swing points. The pvt_lb (20-bar) pivots are only
+# known 20 bars late, which hid the nearest overhead resistance.
+_RECENT_LB = 5
 
 
 def _ladder(x: float, steps, default=0):
@@ -42,6 +45,12 @@ def _ladder(x: float, steps, default=0):
 
 def _ret(a: np.ndarray, i: int, n: int) -> float:
     return a[i] / a[i - n] - 1 if i >= n and a[i - n] > 0 else 0.0
+
+
+def _recent_swings(a: np.ndarray, start: int, pick) -> list:
+    """Swing extremes among bars from `start`, each confirmed by _RECENT_LB later bars."""
+    k = _RECENT_LB
+    return [a[j] for j in range(max(k, start), len(a) - k) if a[j] == pick(a[j - k:j + k + 1])]
 
 
 def _inputs(ia, i: int, r, pvt_lb: int) -> dict:
@@ -70,10 +79,11 @@ def _inputs(ia, i: int, r, pvt_lb: int) -> dict:
     known = slice(lo_i, max(lo_i, i - pvt_lb + 1))
     res = ia.ph_series.iloc[known].dropna()
     sup = ia.pl_series.iloc[known].dropna()
-    above = res[res > c[i]]
-    below = sup[sup <= c[i]]
-    resistance = float(above.min()) if len(above) else None
-    support = float(below.max()) if len(below) else None
+    recent_from = max(lo_i, i - pvt_lb + 1)
+    above = [p for p in [*res, *_recent_swings(h, recent_from, np.max)] if p > c[i]]
+    below = [p for p in [*sup, *_recent_swings(l, recent_from, np.min)] if p <= c[i]]
+    resistance = float(min(above)) if above else None
+    support = float(max(below)) if below else None
 
     stop = support - 0.25 * atr if support is not None and c[i] - support <= 3 * atr else c[i] - 2 * atr
     risk = max(c[i] - stop, 0.5 * atr)
@@ -130,9 +140,9 @@ def _inputs(ia, i: int, r, pvt_lb: int) -> dict:
 def _leadership(r, x: dict, swing_label) -> dict:
     # Relative strength vs Nifty only (30)
     mid = _ladder((2 * r.rs3 + r.rs6) / 3, ((0.15, 12), (0.10, 10), (0.05, 8), (0.03, 6), (0.0, 4), (-0.03, 2)))
-    short = _ladder(0.7 * r.rs1 + 0.3 * r.rs_val, ((0.06, 8), (0.03, 6), (0.01, 4), (0.0, 3), (-0.02, 1)))
+    short = _ladder(0.7 * r.rs1 + 0.3 * x["rs5"], ((0.06, 8), (0.03, 6), (0.01, 4), (0.0, 3), (-0.02, 1)))
     # Positive timeframes only: CV4's rs_consistency also rewards all-negative.
-    consistency = 2.5 * sum(t > 0 for t in (r.rs_val, r.rs1, r.rs3, r.rs6))
+    consistency = 2.5 * sum(t > 0 for t in (x["rs5"], r.rs1, r.rs3, r.rs6))
 
     # Trend strength (25). ADX counts only when price is above EMA50.
     trend = 6 * bool(r.trend_up or r.ema_alignment) + 3 * bool(r.ema_alignment) + 5 * bool(r.trend_up)

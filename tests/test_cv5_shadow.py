@@ -44,3 +44,31 @@ def test_table_renders():
     html = cv5_table_html(pd.DataFrame([row]))
     assert "A&lt;B" in html and "CV5 values" not in html
     assert "Run a new scan" in cv5_table_html(pd.DataFrame([{"Stock": "A"}]))
+
+
+def test_recent_swing_high_is_resistance():
+    """A peak 8 bars old is not yet a 20-bar pivot but must cap the room."""
+    from utils.cv5_shadow import _inputs
+    df, nifty = _data()
+    df = df.iloc[:400].copy()
+    last = df["close"].iloc[-1]
+    peak = df["high"].iloc[-60:].max() * 1.05
+    df.iloc[-9, df.columns.get_loc("high")] = peak
+    p = ScoringParams()
+    ia = build_indicators(df, nifty.iloc[:400], p)
+    x = _inputs(ia, -1, compute_bar(ia, -1, p), p.pvt_lb)
+    assert x["room_atr"] is not None
+    assert last + x["room_atr"] * x["atr"] <= peak * 1.0001
+
+
+def test_short_term_rs_ignores_composite():
+    from dataclasses import replace
+    from utils.cv5_shadow import _inputs, _leadership
+    df, nifty = _data()
+    p = ScoringParams()
+    ia = build_indicators(df, nifty, p)
+    r = compute_bar(ia, -1, p)
+    x = _inputs(ia, -1, r, p.pvt_lb)
+    a = _leadership(replace(r, rs_val=-1.0), x, None)["rs"]
+    b = _leadership(replace(r, rs_val=1.0), x, None)["rs"]
+    assert a == b
