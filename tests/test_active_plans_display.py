@@ -19,8 +19,9 @@ def test_pnl_cell_values():
 
 
 def test_score_cells_dash_when_missing():
-    assert sc._ap_num(None, ".1f") == "—" and sc._ap_num(float("nan"), ".0f") == "—"
-    assert sc._ap_num(58.7, ".1f") == "58.7" and sc._ap_num(0.0, ".0f") == "0"
+    for missing in (None, float("nan")):
+        assert ">—<" in sc._ap_priority_cell(missing)
+    assert ">58.7<" in sc._ap_priority_cell(58.7)
 
 
 def test_quote_uses_scan_row_when_it_has_a_price(monkeypatch):

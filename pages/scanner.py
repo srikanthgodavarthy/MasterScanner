@@ -54,6 +54,7 @@ logger = logging.getLogger(__name__)
 import streamlit as st
 import pandas as pd
 from datetime import datetime
+from utils.trade_priority import trade_priority
 from utils.cv5_table import cv5_table_html
 from utils.time_utils import now_ist as _now_ist, IST as _IST, is_market_hours_ist
 from utils.plan_exit_status import ACTION_RANK, RANK_UNKNOWN, exit_pill_html, exit_summary_html
@@ -2813,13 +2814,6 @@ def _resolve_plan_exit(plan, live: dict | None = None) -> dict:
     return info
 
 
-def _ap_num(v, fmt: str) -> str:
-    """Format a score cell; "—" for None/NaN (symbol not in the scan)."""
-    from utils.pct_change import to_finite
-    f = to_finite(v)
-    return "—" if f is None else format(f, fmt)
-
-
 def _ap_pnl_cell(pnl_pct: float) -> str:
     # A DataFrame turns None into NaN in a float column, and `nan is None` is
     # False — NaN used to fall through and render as "nan%" (PVRINOX/GLAND/
@@ -2882,7 +2876,7 @@ def _render_active_plans_tab(df_aug: pd.DataFrame, preloaded_plans: dict | None 
         st.info("Supabase isn't configured, so Active Plans can't be loaded. Trade lifecycle persistence requires Supabase.")
         return
 
-    from utils.setup_persistence import compute_pnl_pct, derive_trigger_label
+    from utils.setup_persistence import compute_pnl_pct
 
     open_plans = preloaded_plans if preloaded_plans is not None else load_open_setup_plans()
     # Active Setups = entered only (ACTIVE/T1_HIT) — WAITING plans are
@@ -2905,15 +2899,12 @@ def _render_active_plans_tab(df_aug: pd.DataFrame, preloaded_plans: dict | None 
             live_lookup[sym] = {
                 "cmp":         float(r.get("Entry", 0) or 0),
                 "current_rec": str(r.get("Recommendation", r.get("Category", ""))),
-                "composite":   float(r.get("CV1_Composite", 0) or 0),
+                "priority":    trade_priority(r, settings),
                 # [2026-10-05, SG request] scoring_core norm_score (0-100),
                 # surfaced by scanner_engine as the "Score" column.
                 "norm_score":  float(r.get("Score", 0) or 0),
                 "pct_chg":     _fresh_pct_chg(r),
                 "vol_ratio":   float(r.get("VolRatio", 0) or 0),
-                # [2026-11-04] live trigger read; only used when the plan has
-                # no frozen locked_trigger (plans minted before that field).
-                "trigger":     derive_trigger_label(r),
             }
 
     # [2026-10-05, SG request] PB and MOM are removed from the scanner
@@ -2935,9 +2926,9 @@ def _render_active_plans_tab(df_aug: pd.DataFrame, preloaded_plans: dict | None 
     rows = []
     for sym, plan in open_plans.items():
         live   = live_lookup.get(sym, {})
-        in_scan = bool(live)
         cmp_px, cur_pct = _resolve_plan_quote(live, sym)
         _exit = _resolve_plan_exit(plan, live)
+        _score, _why = live.get("priority") or trade_priority(None)
         rows.append({
             "setup_id":     plan.setup_id,
             "Symbol":       sym,
@@ -2951,10 +2942,9 @@ def _render_active_plans_tab(df_aug: pd.DataFrame, preloaded_plans: dict | None 
             "SL":           plan.sl_locked,
             "T1":           plan.t1_locked,
             "CurrentPrice": cmp_px,
-            # None (not 0.0) when the symbol isn't in the scan: a fake 0.0
-            # composite/score reads as a real, terrible score.
-            "CV4Composite": live.get("composite") if in_scan else None,
-            "NormScore":    live.get("norm_score") if in_scan else None,
+            # None (not 0.0) when not eligible: a fake 0.0 reads as a real score.
+            "Priority":     _score,
+            "PriorityWhy":  _why,
             "PnLPct":       compute_pnl_pct(plan.entry_locked, cmp_px) if cmp_px > 0 else None,
             "DaysActive":   _compute_days_active_safe(plan.first_actionable_date),
             "CurrentRec":   live.get("current_rec", ""),
@@ -2963,8 +2953,6 @@ def _render_active_plans_tab(df_aug: pd.DataFrame, preloaded_plans: dict | None 
             "ExitRank":     ACTION_RANK.get(_exit.get("action"), RANK_UNKNOWN),
             "CurVolRatio":  live.get("vol_ratio", 0.0),
             "EntryTime":    _ap_entry_time(getattr(plan, "activated_at", ""), getattr(plan, "created_at", "")),
-            "Trigger":      (getattr(plan, "locked_trigger", "") or live.get("trigger", "") or ""),
-            "TriggerFrozen": bool(getattr(plan, "locked_trigger", "")),
         })
 
     rows_df = pd.DataFrame(rows)
@@ -3075,21 +3063,14 @@ def _ap_entry_time(activated_at, created_at) -> tuple[str, bool]:
     return "", False
 
 
-def _ap_trigger_cell(trigger: str, frozen: bool = True) -> str:
-    """Trigger column cell: one pill per label (Breakout / PB / Fib ...).
-    `frozen` False = read from today's live scan row because the plan has no
-    saved trigger; shown dimmed with a tooltip."""
-    labels = [t.strip() for t in str(trigger or "").split(",") if t.strip()]
-    if not labels:
-        return '<td class="col-num" style="text-align:center;color:var(--muted);">—</td>'
-    tip = ("Trigger saved when the plan was minted" if frozen else
-           "Plan has no saved trigger; this is today's live scan read")
-    opacity = "" if frozen else "opacity:.6;"
-    pills = " ".join(
-        f'<span style="background:#21262d;color:#c9d1d9;border:1px solid #30363d;'
-        f'font-weight:600;font-size:10px;border-radius:4px;padding:1px 6px;{opacity}">'
-        f'{html.escape(t)}</span>' for t in labels)
-    return f'<td style="text-align:center;" title="{tip}">{pills}</td>'
+def _ap_priority_cell(score, why: str = "") -> str:
+    """Trade Priority Score, or "—" with the failed eligibility check on hover."""
+    from utils.pct_change import to_finite
+    f = to_finite(score)
+    if f is None:
+        tip = html.escape(f"Not ranked: {why or 'not eligible'}", quote=True)
+        return f'<td class="col-num" style="color:var(--muted)" title="{tip}">—</td>'
+    return f'<td class="col-num" style="font-weight:700">{f:.1f}</td>'
 
 
 def _ap_volume_cell(vol_ratio, conflict_flag=False, conflict_reason="") -> str:
@@ -3131,13 +3112,15 @@ def _render_active_plans_table_body(rows_df: pd.DataFrame, df_aug: pd.DataFrame,
         return
 
     sort_key = st.selectbox(
-        "Sort by", ["Days Active (low → high)", "PnL% ↓", "Norm Score ↓", "Exit status (urgent first)", "Symbol A→Z"],
+        "Sort by", ["Trade priority ↓", "Days Active (low → high)", "PnL% ↓", "Exit status (urgent first)", "Symbol A→Z"],
         key=f"active_plans_sort_{key_suffix}", label_visibility="collapsed",
     )
     if sort_key == "PnL% ↓":
         rows_df = rows_df.sort_values("PnLPct", ascending=False, na_position="last")
-    elif sort_key == "Norm Score ↓":
-        rows_df = rows_df.sort_values("NormScore", ascending=False)
+    elif sort_key == "Trade priority ↓":
+        # Unranked (ineligible) open trades stay visible, at the bottom.
+        rows_df = rows_df.sort_values(["Priority", "DaysActive", "Symbol"],
+                                      ascending=[False, True, True], na_position="last")
     elif sort_key == "Exit status (urgent first)":
         rows_df = rows_df.sort_values(["ExitRank", "DaysActive"], ascending=[True, True])
     elif sort_key == "Symbol A→Z":
@@ -3146,18 +3129,12 @@ def _render_active_plans_table_body(rows_df: pd.DataFrame, df_aug: pd.DataFrame,
         rows_df = rows_df.sort_values("DaysActive", ascending=True)
 
     # ── Table ───────────────────────────────────────────────────────
-    # [2026-09-08, SG request] CV4 Composite and Volume moved next to
-    # Status — the two "how strong/how confirmed is this setup right
-    # now" reads, so they're visible before scrolling past CMP/Source/
-    # Entry/SL/T1 to find them.
     header = (
-        '<tr><th>#</th><th class="col-stock">Symbol</th><th>Status</th>'
+        '<tr><th>#</th><th class="col-stock">Symbol</th>'
         '<th title="Exit Intelligence Engine — the same read as the Portfolio page (EXIT / REDUCE / HOLD / ADD)">Exit</th>'
-        '<th>CV4 Composite</th>'
-        '<th title="scoring_core norm_score (0-100)">Norm Score</th>'
+        '<th title="40% Conviction + 35% Entry Quality + 25% Leadership, eligible stocks only (unvalidated weights)">Trade Priority</th>'
         '<th>Volume</th><th>CMP</th>'
         + "".join(f"<th>{_ap_source_header_label(_c)}</th>" for _c in _ap_source_columns())
-        + '<th title="What fired the entry, frozen when the plan was minted">Trigger</th>'
         + '<th>SL (CV4)</th><th>T1 (CV4)</th><th>PnL%</th>'
         '<th>No of Days</th></tr>'
     )
@@ -3182,14 +3159,11 @@ def _render_active_plans_table_body(rows_df: pd.DataFrame, df_aug: pd.DataFrame,
         body += (
             f'<tr class="{_row_class}"><td class="col-rank">{rank}</td>'
             f'<td class="col-stock">{_tv_link(r["Symbol"], pct_chg=r["CurPctChg"])}</td>'
-            f'<td>{_ap_status_badge(r["Status"])}</td>'
             + exit_pill_html(r["ExitInfo"])
-            + f'<td class="col-num">{_ap_num(r["CV4Composite"], ".1f")}</td>'
-            f'<td class="col-num">{_ap_num(r["NormScore"], ".0f")}</td>'
+            + _ap_priority_cell(r["Priority"], r["PriorityWhy"])
             + _vol_cell
             + f'<td class="col-num">{_px(r["CurrentPrice"])}</td>'
             f'{_ap_per_source_cells(r["Source"], r["ContribSources"], r["SourceEntries"], r["Entry"], r["EntryTime"])}'
-            f'{_ap_trigger_cell(r["Trigger"], r["TriggerFrozen"])}'
             f'<td class="col-num">{_px(r["SL"])}</td>'
             f'<td class="col-num">{_px(r["T1"])}</td>'
             + _ap_pnl_cell(r["PnLPct"])
@@ -3275,8 +3249,8 @@ def _ap_one_source_badge(src: str) -> str:
     # not the signal logic, unlike PB/MOM/FP which are all named after
     # their actual engine (Pre-Breakout squeeze, Momentum, Five
     # Pillars). The engine LS actually promotes off is CV4's own
-    # Actionable/Execute/Elite tiers — the same "CV4 Composite" column
-    # sitting right next to this one in the table header — so "CV4" is
+    # Actionable/Execute/Elite tiers — the CV4 pillar scores —
+    # so "CV4" is
     # the equivalent logic-named label for this source, same pattern as
     # the other three.
     return ('<span style="background:#58a6ff;color:#0d1117;font-weight:700;font-size:10px;'

@@ -45,7 +45,7 @@ def test_conflict_reason_is_html_escaped():
     assert "<script>" not in cell and 'a"b' not in cell
 
 
-# ── Entry column rename / entry time / Trigger column [2026-11-04] ───────────
+# ── Entry column rename / entry time [2026-11-04] ───────────
 def test_cv4_column_is_displayed_as_entry():
     assert sc._ap_source_header_label("CV4") == "Entry"
     assert sc._ap_source_header_label("PB") == "PB"
@@ -76,17 +76,6 @@ def test_entry_time_legacy_date_only_falls_back_to_same_day_created_at():
     # created on a different day -> no made-up time
     assert sc._ap_entry_time("2026-11-04T00:00:00+00:00", "2026-11-02T05:40:00+00:00") == ("", False)
     assert sc._ap_entry_time("", "") == ("", False)
-
-
-def test_trigger_cell_pills_and_empty():
-    cell = sc._ap_trigger_cell("Breakout, PB")
-    assert "Breakout" in cell and "PB" in cell and cell.count("<span") == 2
-    assert ">—<" in sc._ap_trigger_cell("")
-    assert "opacity" in sc._ap_trigger_cell("Fib", frozen=False)
-
-
-def test_trigger_cell_escapes_html():
-    assert "<script>" not in sc._ap_trigger_cell("<script>")
 
 
 def test_derive_trigger_label():
