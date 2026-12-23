@@ -521,7 +521,7 @@ class DoreOptionsSettings:
     # Confidence moves by signal * max_adj (sign-flipped for PE). When the rotation opposes the trade
     # the recommended strike drops to Conservative. Supporting rotation never pushes further OTM.
     # Replaces the level-based tilt above whenever it is on. Weights are not backtested.
-    enable_sector_rotation:       bool  = False  # off until a point-in-time replay supports it
+    enable_sector_rotation:       bool  = True
     sector_rotation_max_adj:      float = 5.0
     sector_rotation_defensive_at: float = 0.5
 
