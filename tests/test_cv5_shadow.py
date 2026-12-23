@@ -72,3 +72,79 @@ def test_short_term_rs_ignores_composite():
     a = _leadership(replace(r, rs_val=-1.0), x, None)["rs"]
     b = _leadership(replace(r, rs_val=1.0), x, None)["rs"]
     assert a == b
+
+
+def _inputs_for(df, nifty):
+    from utils.cv5_shadow import _inputs
+    p = ScoringParams()
+    ia = build_indicators(df, nifty, p)
+    r = compute_bar(ia, -1, p)
+    return _inputs(ia, -1, r, p.pvt_lb), r
+
+
+def _drift_up(dip_bars_ago=None, n=200):
+    """Steady rise, so there are no swing lows except an optional injected dip.
+    A spike 60 bars back supplies resistance, needed to recover risk from room_r."""
+    idx = pd.bdate_range("2022-01-03", periods=n)
+    c = pd.Series(100 + 0.1 * np.arange(n), idx)
+    df = pd.DataFrame({"open": c, "high": c + 1, "low": c - 1, "close": c,
+                       "volume": 1e6}, idx)
+    df.iloc[-61, df.columns.get_loc("high")] = 130.0
+    if dip_bars_ago is not None:
+        df.iloc[-1 - dip_bars_ago, df.columns.get_loc("low")] = 117.5
+    return df, pd.Series(18000.0, idx)
+
+
+def _stop_and_risk(x):
+    risk = x["room_atr"] * x["atr"] / x["room_r"]
+    return x["close"] - risk, risk
+
+
+def test_recent_swing_low_sets_support_stop_and_risk():
+    """A low 8 bars old is not yet a 20-bar pivot but must anchor the stop."""
+    base, _ = _inputs_for(*_drift_up())
+    assert base["support_atr"] is None
+    base_stop, base_risk = _stop_and_risk(base)
+    assert np.isclose(base_stop, base["close"] - 2 * base["atr"])  # ATR fallback
+
+    x, _ = _inputs_for(*_drift_up(dip_bars_ago=8))
+    assert np.isclose(x["close"] - x["support_atr"] * x["atr"], 117.5)
+    stop, risk = _stop_and_risk(x)
+    assert np.isclose(stop, 117.5 - 0.25 * x["atr"])
+    assert np.isclose(risk, x["close"] - stop)
+    assert risk < base_risk
+    assert x["room_r"] > base["room_r"]
+
+
+def test_unconfirmed_low_is_not_support():
+    """Only 3 later bars: fewer than the 5 needed to confirm the swing."""
+    x, _ = _inputs_for(*_drift_up(dip_bars_ago=3))
+    assert x["support_atr"] is None
+    stop, _ = _stop_and_risk(x)
+    assert np.isclose(stop, x["close"] - 2 * x["atr"])
+
+
+def test_rs5_matches_manual_nifty_relative_return():
+    from dataclasses import replace
+    from utils.cv5_shadow import _leadership
+    idx = pd.bdate_range("2022-01-03", periods=100)
+    c = pd.Series(200.0, idx)
+    nifty = pd.Series(20000.0, idx)
+    # Last six bars. Bars 4 and 6 back differ, so an off-by-one window fails.
+    c.iloc[-7:] = [150, 200, 230, 190, 220, 205, 210]
+    nifty.iloc[-7:] = [19000, 20000, 20100, 19900, 20200, 20300, 20400]
+    df = pd.DataFrame({"open": c, "high": c * 1.01, "low": c * 0.99,
+                       "close": c, "volume": 1e6}, idx)
+    x, r = _inputs_for(df, nifty)
+
+    # Stock +5%, Nifty +2%, relative return 1.05 / 1.02 - 1 = +2.941176%.
+    expected = (210 / 200) / (20400 / 20000) - 1
+    assert np.isclose(expected, 0.02941176470588)
+    # Tolerance allows for Nifty being held as float32 in the indicator arrays.
+    assert np.isclose(x["rs5"], expected, rtol=0, atol=1e-6)
+
+    # Isolate the 5-bar term: mid = 2, short (0.3 * rs5 > 0) = 3, consistency = 2.5.
+    flat = replace(r, rs1=0.0, rs3=0.0, rs6=0.0)
+    assert _leadership(flat, x, None)["rs"] == 7.5
+    # With rs5 at zero: mid = 2, short = 1, consistency = 0.
+    assert _leadership(flat, {**x, "rs5": 0.0}, None)["rs"] == 3
