@@ -16,6 +16,8 @@ import pandas as pd
 logger = logging.getLogger(__name__)
 
 POINTS = 4          # trail points examined (a 3-step window)
+MIN_HOLD = 2        # a new quadrant counts only after this many consecutive completed points
+MIN_COVERAGE = 0.9  # share of the universe that must already be in the history RAM cache
 _UNMAPPED = {"", "Diversified", "Others", "Other", "Unknown"}
 
 
@@ -41,6 +43,9 @@ def classify_trail(rr: list, rm: list) -> tuple[str, float]:
     quads = [_rrg_quadrant(a, b) for a, b in zip(rr, rm)]
     now = quads[-1]
     came_from = next((q for q in reversed(quads[:-1]) if q != now), None)
+    held = next((i for i, q in enumerate(reversed(quads)) if q != now), len(quads))
+    if came_from is not None and held < MIN_HOLD:
+        return f"{now}, unconfirmed", 0.0
     direction = trail_direction(rr, rm)
     if direction > 0:
         if now == "Improving":
@@ -83,6 +88,27 @@ def compute_sector_rotation_map(frames: dict, nifty: pd.Series, today=None) -> d
     return out
 
 
+def _warm_source(universe: list) -> "str | None":
+    """A source whose history is already in RAM for most of the universe, else None."""
+    from utils.history_store import cached_symbols
+    from utils.sector_universe import cached_source
+    built = cached_source()
+    if built:
+        return built
+    for source in ("upstox", "yfinance"):
+        if len(cached_symbols(source) & set(universe)) >= MIN_COVERAGE * len(universe):
+            return source
+    return None
+
+
+def _rss_mb() -> float:
+    try:
+        import psutil
+        return psutil.Process().memory_info().rss / 1048576.0
+    except Exception:
+        return float("nan")
+
+
 def attach_sector_rotation(live_pool: dict, rotation: Optional[dict] = None) -> int:
     """Annotate live_pool rows in place with Sector, SectorRotation, SectorRotationSignal, SectorStocks.
     Fail-soft: on any problem DORE simply runs without the signal."""
@@ -94,11 +120,16 @@ def attach_sector_rotation(live_pool: dict, rotation: Optional[dict] = None) -> 
             return 0        # e.g. an index-only scan: don't load 500 histories for nothing
         if rotation is None:
             from utils.scanner_engine import NIFTY500_SYMBOLS, fetch_nifty
-            from utils.sector_universe import cached_source, universe_sector_frames
-            # Reuse whichever source the scanner already loaded, so no second history cache is built.
-            source = cached_source() or "upstox"
+            from utils.sector_universe import universe_sector_frames
+            # Never cold-load 500 histories from here: run only on what is already in RAM.
+            source = _warm_source(NIFTY500_SYMBOLS)
+            if source is None:
+                logger.info("sector rotation skipped: history cache not warm yet")
+                return 0
+            before = _rss_mb()
             rotation = compute_sector_rotation_map(
                 universe_sector_frames(NIFTY500_SYMBOLS, source=source), fetch_nifty("1y", source=source))
+            logger.info("sector rotation: RSS %.0f -> %.0f MB", before, _rss_mb())
         n = 0
         for sym, row in live_pool.items():
             if not isinstance(row, dict):

@@ -889,6 +889,15 @@ def get_live_history_cached(
     return result
 
 
+def cached_symbols(source: str) -> set:
+    """Symbols already held in RAM for `source` today. Never loads anything."""
+    with _LIVE_CACHE_LOCK:
+        state = _live_cache.get(source)
+        if state is None or state["loaded_date"] != date.today():
+            return set()
+        return set(state["data"])
+
+
 def update_live_cache(source: str, patched: dict, dirty_symbols) -> None:
     """
     Writes today's live-patched bars (from

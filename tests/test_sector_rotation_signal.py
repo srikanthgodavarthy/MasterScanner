@@ -35,7 +35,8 @@ def test_engine_tilts_confidence_and_turns_defensive_when_rotation_opposes():
 
     def plan(signal):
         return _conf_with(_row(100, CV1_EntryQuality=66, Sector="IT", SectorStocks=10,
-                       SectorRotation="x", SectorRotationSignal=signal), DoreOptionsSettings())
+                       SectorRotation="x", SectorRotationSignal=signal),
+                          DoreOptionsSettings(enable_sector_rotation=True))
 
     flat, with_, against = plan(0.0), plan(1.0), plan(-1.0)
     sign = 1 if flat.direction == "CE" else -1
@@ -59,3 +60,33 @@ def test_crossing_still_counts_one_bar_later():
 def test_trail_heading_the_wrong_way_gives_no_signal():
     # crossed into Improving, then the latest step turns down
     assert classify_trail([99, 99.2, 99.3, 99.1], [99, 100.8, 101.2, 100.4])[1] == 0.0
+
+
+def test_one_bar_crossing_is_unconfirmed():
+    assert classify_trail([98, 98.5, 99, 99.2], [99, 99.3, 99.6, 101]) == ("Improving, unconfirmed", 0.0)
+
+
+def test_off_by_default_and_never_cold_loads(monkeypatch):
+    import utils.history_store as hs
+    import utils.sector_universe as su
+    from utils.dore_options_engine import DoreOptionsSettings
+
+    assert DoreOptionsSettings().enable_sector_rotation is False
+    su.clear()
+    monkeypatch.setattr(hs, "_live_cache", {})
+    monkeypatch.setattr(su, "universe_sector_frames", lambda *a, **k: (_ for _ in ()).throw(AssertionError("loaded")))
+    assert attach_sector_rotation({"TCS": {}}) == 0
+
+
+def test_replay_cannot_see_the_plan_date_or_later():
+    from scripts.eval_sector_rotation import rotation_as_of
+
+    idx = pd.bdate_range("2025-01-01", periods=320)
+    rng = np.random.default_rng(2)
+    closes = {s: pd.Series(100 * np.cumprod(1 + rng.normal(0, 0.01, 320)), index=idx)
+              for s in ("TCS", "INFY", "WIPRO", "HCLTECH")}
+    nifty = pd.Series(100 * np.cumprod(1 + rng.normal(0, 0.008, 320)), index=idx)
+    day = idx[-10]
+    changed = {s: c.where(c.index < day, c * 3) for s, c in closes.items()}
+    a = rotation_as_of(closes, nifty, day)
+    assert a and a == rotation_as_of(changed, nifty, day)
