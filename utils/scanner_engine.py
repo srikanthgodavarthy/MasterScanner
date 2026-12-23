@@ -2557,6 +2557,15 @@ def score_stock(
         cv1 = None   # Decision Engine call below is skipped entirely for this symbol —
                      # see compute_decision(mode="production") requirement below
 
+    # CV5 shadow columns (display/comparison only, never gates) — utils/cv5_shadow.py
+    if (settings or {}).get("cv5_shadow_enabled"):
+        try:
+            from utils.cv5_shadow import compute_cv5
+            result.update(compute_cv5(ia, -1, r, smc_state=_cv4_smc_state,
+                                      swing_label=_cv4_swing_label, pvt_lb=_pvt_lb))
+        except Exception:
+            _log.exception("score_stock: cv5 shadow failed for %s", symbol)
+
     # [Phase 7 cutover, 2026-09-01] The former "CV4 shadow scoring" block
     # that lived here (a second compute_conviction_v4() call writing
     # CV4_* columns for comparison against CV1_*) has been removed — CV4

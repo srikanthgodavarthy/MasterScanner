@@ -380,6 +380,8 @@ settings = {
     "ic_min_reaction_score":     ss.get("ic_min_reaction_score",     DEFAULTS["ic_min_reaction_score"]),
     # ── Backtest engine default (Settings page → Backtest page) ──────
     "bt_default_engine":         ss.get("bt_default_engine",         DEFAULTS["bt_default_engine"]),
+    # CV5 shadow comparison columns (never gates)
+    "cv5_shadow_enabled":        ss.get("cv5_shadow_enabled",        DEFAULTS["cv5_shadow_enabled"]),
 }
 
 def _page_dashboard():

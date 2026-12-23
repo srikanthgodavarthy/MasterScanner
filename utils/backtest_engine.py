@@ -320,6 +320,21 @@ def generate_signals_historical(
             current_price=(_r.entry_ref or _r.entry), settings=settings,
         )
 
+    def _cv5_for_bar(_r, _i):
+        """CV5 shadow columns for bar _i; {} unless cv5_shadow_enabled."""
+        if not (settings or {}).get("cv5_shadow_enabled"):
+            return {}
+        try:
+            from utils.cv5_shadow import compute_cv5
+            _smc = _bt_smc_states[_i] if _bt_smc_states is not None and _i < len(_bt_smc_states) else None
+            _swing = (_bt_swing_labels.iloc[_i]
+                      if _bt_swing_labels is not None and _i < len(_bt_swing_labels) else None)
+            return compute_cv5(ia, _i, _r, smc_state=_smc, swing_label=_swing,
+                               pvt_lb=getattr(params, "pvt_lb", 20))
+        except Exception:
+            _log.exception("cv5 shadow failed at bar %s", _i)
+            return {}
+
     # ── Dispatch state for signal_dispatch mode ───────────────────
     # A single mutable dict shared across all bar iterations for this symbol.
     # compute_bar() updates "dispatch_bar" and "prev_buy_active" in-place.
@@ -765,6 +780,7 @@ def generate_signals_historical(
             "cv4_composite_experimental": _cv1.composite_experimental,
             "cv4_composite":       _cv1.composite,
             "cv4_signal_class":    _cv1.signal_class,
+            **_cv5_for_bar(r, i),
             "t3":              _sig_t3,
             "t1_mult":         _t1m,
             "t2_mult":         _t2m,
@@ -1744,6 +1760,7 @@ def simulate_trades(
             "cv4_composite_experimental": float(sig.get("cv4_composite_experimental", 0) or 0),
             "cv4_composite":          float(sig.get("cv4_composite",   0) or 0),
             "cv4_signal_class":       str(sig.get("cv4_signal_class", "") or ""),
+            **{k: v for k, v in sig.items() if k.startswith("cv5_")},
             "admitted_via_promo_bypass": bool(sig.get("admitted_via_promo_bypass", False)),
             "base_tier":              str(sig.get("base_tier", "") or ""),
             "natural_cv4_class":      str(sig.get("natural_cv4_class", "") or ""),

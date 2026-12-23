@@ -178,6 +178,8 @@ DEFAULTS = {
     "cv4_legacy_cv_cci":                False,
     "cv4_legacy_ls_trend_age":          False,
     "cv4_legacy_sector_missing_credit": False,
+    # CV5 shadow columns (utils/cv5_shadow.py). Comparison only; never gates.
+    "cv5_shadow_enabled": True,
     # ── LEGACY — CV1 v3 tier / signal thresholds (see utils/conviction_score_v1.py
     # V3_THRESHOLD_DEFAULTS — decile-backtest calibrated, 2026-07). The Live
     # Scanner has run on CV4 (v4_* above) since July 2026; these v3_* keys
