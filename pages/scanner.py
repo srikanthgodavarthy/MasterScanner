@@ -54,6 +54,7 @@ logger = logging.getLogger(__name__)
 import streamlit as st
 import pandas as pd
 from datetime import datetime
+from utils.cv5_table import cv5_table_html
 from utils.time_utils import now_ist as _now_ist, IST as _IST, is_market_hours_ist
 from utils.plan_exit_status import ACTION_RANK, RANK_UNKNOWN, exit_pill_html, exit_summary_html
 from utils.pct_change import (
@@ -3210,6 +3211,9 @@ def _render_active_plans_table_body(rows_df: pd.DataFrame, df_aug: pd.DataFrame,
         if _ap_pills_html:
             with st.expander("🔬 Stock Breakdown Summary", expanded=False):
                 st.markdown(_ap_pills_html, unsafe_allow_html=True)
+        if (settings or {}).get("cv5_shadow_enabled"):
+            with st.expander("🧪 CV5 Shadow Breakdown", expanded=False):
+                st.markdown(cv5_table_html(_ap_breakdown_subset), unsafe_allow_html=True)
 
     # ── Manual exit control ─────────────────────────────────────────
     closeable = rows_df[rows_df["Status"].isin(["ACTIVE", "T1_HIT"])]

@@ -35,3 +35,12 @@ def test_no_lookahead():
     df, nifty = _data()
     for i in (300, 420, 550):
         assert _score(df, nifty, i) == _score(df.iloc[: i + 1], nifty.iloc[: i + 1], -1)
+
+
+def test_table_renders():
+    from utils.cv5_table import cv5_table_html
+    row = {"Stock": "A<B", "CV1_Leadership": 70, "CV1_Conviction": 60, "CV1_EntryQuality": 60,
+           **_score(*_data(), i=-1)}
+    html = cv5_table_html(pd.DataFrame([row]))
+    assert "A&lt;B" in html and "CV5 values" not in html
+    assert "Run a new scan" in cv5_table_html(pd.DataFrame([{"Stock": "A"}]))

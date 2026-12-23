@@ -127,7 +127,7 @@ def _inputs(ia, i: int, r, pvt_lb: int) -> dict:
     )
 
 
-def _leadership(r, x: dict, swing_label) -> int:
+def _leadership(r, x: dict, swing_label) -> dict:
     # Relative strength vs Nifty only (30)
     mid = _ladder((2 * r.rs3 + r.rs6) / 3, ((0.15, 12), (0.10, 10), (0.05, 8), (0.03, 6), (0.0, 4), (-0.03, 2)))
     short = _ladder(0.7 * r.rs1 + 0.3 * r.rs_val, ((0.06, 8), (0.03, 6), (0.01, 4), (0.0, 3), (-0.02, 1)))
@@ -152,8 +152,8 @@ def _leadership(r, x: dict, swing_label) -> int:
 
     structural = 5 if swing_label in ("HH", "HL") else 2 if swing_label in ("EH", "EL") else 0
 
-    total = mid + short + consistency + trend + persistence + sector + participation + structural
-    return total
+    return dict(rs=mid + short + consistency, trend=trend, persist=persistence,
+                sector=sector, participation=participation, structure=structural)
 
 
 def _deterioration(r, x: dict) -> int:
@@ -161,7 +161,7 @@ def _deterioration(r, x: dict) -> int:
         + int(x["lost_ema20"]) + int(x["rs_divergence"])
 
 
-def _conviction_base(r, x: dict) -> float:
+def _conviction_base(r, x: dict) -> dict:
     """Long thesis, without SMC (max 85)."""
     trend = 7 * bool(r.price_above_ema50) + 7 * (x["slope_now"] > 0) + 6 * (x["slope_now"] > x["slope_prior"])
 
@@ -184,7 +184,8 @@ def _conviction_base(r, x: dict) -> float:
         6 * bool(r.in_golden_relaxed),
         3 * bool(r.squeeze_release),
     )
-    return trend + momentum + rel + volume + _market_regime_score_v4(r, "BULLISH") + setup
+    return dict(trend=trend, momentum=momentum, rs=rel, volume=volume,
+                regime=_market_regime_score_v4(r, "BULLISH"), setup=setup)
 
 
 def _smc_graded(smc) -> int:
@@ -211,7 +212,7 @@ def _smc_entry(smc, x: dict) -> int:
     return retest + fresh + 5
 
 
-def _entry_base(r, x: dict) -> float:
+def _entry_base(r, x: dict) -> dict:
     """Entry Quality without SMC (max 75)."""
     trend = 10 * bool(r.ema9_bullish) + 6 * bool(r.price_above_ema9) + 4 * (r.ema9_spread_accel > 0)
     timing = 15 if r.cci_momentum_break else 10 if r.recent_cci_recovery else 5 if r.cci_rising else 0
@@ -235,17 +236,24 @@ def _entry_base(r, x: dict) -> float:
     consumed += 3 * (rr is not None and rr < 1.5) + 2 * (r.bars_since_setup_actual > 7)
     extension = max(0, 15 - stretch - consumed)
 
-    return trend + timing + location + volume + extension
+    return dict(trend=trend, timing=timing, location=location, volume=volume, extension=extension)
 
 
 def compute_cv5(ia, i: int, r, smc_state=None, swing_label=None, pvt_lb: int = 20) -> dict:
     x = _inputs(ia, i, r, pvt_lb)
     flags = _deterioration(r, x)
-    cv = _conviction_base(r, x)
-    eq = _entry_base(r, x)
+    ls_p = _leadership(r, x, swing_label)
+    cv_p = _conviction_base(r, x)
+    eq_p = _entry_base(r, x)
+    cv, eq = sum(cv_p.values()), sum(eq_p.values())
     clip = lambda val: int(max(0, min(100, round(val))))
+    # Sub-factors for the breakdown table, on the same scale as their pillar total.
+    parts = {f"_cv5_{pillar}_{name}": round(float(v) * scale, 1)
+             for pillar, vals, scale in (("ls", ls_p, 1.0), ("cv", cv_p, 100 / 85), ("eq", eq_p, 100 / 75))
+             for name, v in vals.items()}
     return {
-        "cv5_leadership":        clip(_leadership(r, x, swing_label) - 4 * flags),
+        **parts,
+        "cv5_leadership":        clip(sum(ls_p.values()) - 4 * flags),
         "cv5_deterioration":     flags,
         "cv5_conviction":        clip(cv * 100 / 85),
         "cv5_conviction_sb":     clip(cv + 15 * smc_sweep_break_present(smc_state, "BULLISH")),
