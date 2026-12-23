@@ -52,6 +52,12 @@ def universe_sector_frames(universe: list, source: str = "yfinance") -> dict:
         return frames
 
 
+def cached_source() -> "str | None":
+    """Source of the most recently built baskets, or None."""
+    with _LOCK:
+        return max(_CACHE, key=lambda k: _CACHE[k][0]) if _CACHE else None
+
+
 def clear() -> None:
     with _LOCK:
         _CACHE.clear()

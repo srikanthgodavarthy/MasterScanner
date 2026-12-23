@@ -4430,6 +4430,14 @@ def _dore_options_plan_table_html(df: pd.DataFrame, scan_time=None) -> str:
         '--' when unavailable (plan loaded from the DB, sector too small, or the feature is off)."""
         import html as _html
         sec, stren = r.get("sector"), r.get("sector_strength")
+        rot = r.get("sector_rotation")
+        if sec and isinstance(rot, str) and rot:
+            adj = float(r.get("sector_adj") or 0.0)
+            col = "#3fb950" if adj > 0 else "#f85149" if adj < 0 else "var(--muted)"
+            return (f'<span style="white-space:nowrap;">{_html.escape(str(sec))} '
+                    f'<span style="color:{col};font-weight:700;">{_html.escape(rot)}</span>'
+                    + (f' <span style="color:var(--muted);font-size:11px;">({adj:+.1f})</span>' if adj else "")
+                    + '</span>')
         if not sec or stren is None or pd.isna(stren):
             return '<span style="color:var(--muted);">--</span>'
         stren = float(stren)

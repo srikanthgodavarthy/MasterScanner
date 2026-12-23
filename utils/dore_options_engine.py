@@ -517,6 +517,14 @@ class DoreOptionsSettings:
     sector_strength_neutral:    float = 50.0
     sector_strength_min_stocks: int   = 3
 
+    # Sector ROTATION (utils.sector_rotation_signal): direction on the daily RRG, not the level.
+    # Confidence moves by signal * max_adj (sign-flipped for PE). When the rotation opposes the trade
+    # the recommended strike drops to Conservative. Supporting rotation never pushes further OTM.
+    # Replaces the level-based tilt above whenever it is on. Weights are not backtested.
+    enable_sector_rotation:       bool  = True
+    sector_rotation_max_adj:      float = 5.0
+    sector_rotation_defensive_at: float = 0.5
+
     # [Fix, 2026-09-09, SG report] The weights above put 55% of the
     # final score on sig.setup_conviction + sig.entry_quality — both
     # pass-throughs from utils.scanner_engine.score_stock()'s equity
@@ -969,6 +977,8 @@ class MasterScannerSignal:
     sector:                 str             = ""
     sector_strength:        Optional[float] = None
     sector_direction:       str             = ""
+    sector_rotation:        str             = ""
+    sector_rotation_signal: float           = 0.0
     sector_rank:            Optional[int]   = None
     sector_stocks:          int             = 0
 
@@ -1081,6 +1091,8 @@ class MasterScannerSignal:
             sector=str(row.get("Sector") or ""),
             sector_strength=(float(row["SectorStrength"]) if row.get("SectorStrength") is not None else None),
             sector_direction=str(row.get("SectorDirection") or ""),
+            sector_rotation=str(row.get("SectorRotation") or ""),
+            sector_rotation_signal=float(row.get("SectorRotationSignal") or 0.0),
             sector_rank=(int(row["SectorRank"]) if row.get("SectorRank") is not None else None),
             sector_stocks=int(row.get("SectorStocks") or 0),
         )
@@ -2721,6 +2733,7 @@ class OptionTradePlan:
     sector_strength:          Optional[float] = None
     sector_direction:         Optional[str]   = None
     sector_adj:               float           = 0.0
+    sector_rotation:          Optional[str]   = None
 
     @property
     def structural_available(self) -> bool:
@@ -4858,6 +4871,11 @@ def compute_dore_trade_plan(
     per_label_ok: dict[str, bool] = {}
     primary_premium_quality = primary_oi_quality = 0.0
     primary_quote: Optional[PremiumQuote] = None
+    # Sector rotation, signed for this trade: + supports it, - opposes it.
+    rotation_aligned = 0.0
+    if (settings.enable_sector_rotation and not is_index_symbol(sig.symbol)
+            and sig.sector_stocks >= settings.sector_strength_min_stocks):
+        rotation_aligned = sig.sector_rotation_signal * (1.0 if dir_ == CE else -1.0)
     for label in (CONSERVATIVE, BALANCED, AGGRESSIVE):
         candidate, reasons, premium_quality, oi_quality, ok, quote = _build_candidate(
             label, strikes[label], dir_, chain, sig, settings,
@@ -4872,6 +4890,16 @@ def compute_dore_trade_plan(
             primary_premium_quality, primary_oi_quality = premium_quality, oi_quality
             primary_quote = quote
             all_reasons.extend(reasons)
+
+    # Opposing sector rotation -> recommend the Conservative strike, only if it cleared liquidity.
+    if (rotation_aligned <= -settings.sector_rotation_defensive_at
+            and _primary_label != CONSERVATIVE and per_label_ok[CONSERVATIVE]):
+        _primary_label = CONSERVATIVE
+        (_, all_reasons, primary_premium_quality, primary_oi_quality, _,
+         primary_quote) = _build_candidate(
+            CONSERVATIVE, strikes[CONSERVATIVE], dir_, chain, sig, settings,
+            calendar_dte=(calendar_dte if calendar_dte is not None else dte),
+            years_to_expiry=_yrs_left, theta_verdict=_theta_verdict)
 
     # [Fix, 2026-08-21, Issue 2] Must gate on the candidate that's
     # actually about to become `primary` — the trade DORE recommends,
@@ -4906,7 +4934,10 @@ def compute_dore_trade_plan(
     score = final_score(sig, mom, primary_oi_quality, expiry_suit, primary_premium_quality, settings)
     # [2026-12-08] Sector strength tilt -- additive, direction-aware, zero at neutral (see settings docstring).
     sector_adj = 0.0
-    if settings.enable_sector_strength and not is_index_symbol(sig.symbol):
+    if settings.enable_sector_rotation:
+        sector_adj = round(settings.sector_rotation_max_adj * rotation_aligned, 1)
+        score = round(max(0.0, min(100.0, score + sector_adj)), 1)
+    elif settings.enable_sector_strength and not is_index_symbol(sig.symbol):
         from utils.sector_strength import sector_tilt
         sector_adj = sector_tilt(sig.sector_strength, bullish=(dir_ == CE),
                                  max_adj=settings.sector_strength_max_adj,
@@ -5186,6 +5217,7 @@ def compute_dore_trade_plan(
         sector_strength=sig.sector_strength,
         sector_direction=sig.sector_direction or None,
         sector_adj=sector_adj,
+        sector_rotation=sig.sector_rotation or None,
         pullback_score=sig.pullback_score,
         breakout_score=sig.breakout_score,
         continuation_score=sig.continuation_score,

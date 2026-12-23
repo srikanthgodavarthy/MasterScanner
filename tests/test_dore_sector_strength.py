@@ -68,7 +68,7 @@ def test_attach_annotates_rows_and_is_fail_soft():
 
 # ── end to end through the DORE plan ─────────────────────────────────────────
 # [2026-12-08] enable_sector_strength is OFF by default (memory). The tilt tests switch it on.
-_ON = DoreOptionsSettings(enable_sector_strength=True)
+_ON = DoreOptionsSettings(enable_sector_strength=True, enable_sector_rotation=False)
 
 
 def test_sector_strength_is_off_by_default():
@@ -111,8 +111,8 @@ def test_sector_strength_can_be_switched_off_and_is_recorded_on_the_plan():
 
 def test_max_adj_is_tunable_and_indices_are_never_tilted():
     row = _row(100, CV1_EntryQuality=66, Sector="IT", SectorStrength=100, SectorStocks=10)
-    big = _conf_with(row, DoreOptionsSettings(enable_sector_strength=True, sector_strength_max_adj=10.0))
-    small = _conf_with(row, DoreOptionsSettings(enable_sector_strength=True, sector_strength_max_adj=2.0))
+    big = _conf_with(row, DoreOptionsSettings(enable_sector_strength=True, enable_sector_rotation=False, sector_strength_max_adj=10.0))
+    small = _conf_with(row, DoreOptionsSettings(enable_sector_strength=True, enable_sector_rotation=False, sector_strength_max_adj=2.0))
     assert big.confidence_score - small.confidence_score == pytest.approx(8.0, abs=0.11)
 
 

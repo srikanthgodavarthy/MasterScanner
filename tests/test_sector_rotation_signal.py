@@ -1,0 +1,61 @@
+import numpy as np
+import pandas as pd
+
+from utils.sector_rotation_signal import attach_sector_rotation, classify_trail, compute_sector_rotation_map
+
+
+def test_fresh_lagging_to_improving_is_the_strongest_bullish_signal():
+    assert classify_trail([98, 98.5, 99, 99.2], [99, 99.5, 100.4, 101]) == ("Lagging -> Improving", 1.0)
+
+
+def test_failed_rotation_gets_no_bullish_credit():
+    assert classify_trail([99, 99, 99, 99], [99, 101, 100.8, 100.3])[1] == 0.0
+
+
+def test_mirror_leading_to_weakening_is_bearish():
+    assert classify_trail([102, 102, 101.8, 101.5], [101, 100.5, 99.6, 99]) == ("Leading -> Weakening", -1.0)
+
+
+def test_map_ignores_todays_forming_bar_and_annotates_rows():
+    idx = pd.bdate_range("2026-01-01", periods=120)
+    rng = np.random.default_rng(1)
+    frame = pd.DataFrame(100 * np.cumprod(1 + rng.normal(0, 0.01, (120, 4)), axis=0), index=idx)
+    nifty = pd.Series(100 * np.cumprod(1 + rng.normal(0, 0.008, 120)), index=idx)
+    a = compute_sector_rotation_map({"IT": frame}, nifty, today=idx[-1])
+    spiked = frame.copy()
+    spiked.iloc[-1] *= 1.5
+    assert a == compute_sector_rotation_map({"IT": spiked}, nifty, today=idx[-1])
+    pool = {"TCS": {}}
+    assert attach_sector_rotation(pool, a) == 1 and pool["TCS"]["SectorStocks"] == 4
+
+
+def test_engine_tilts_confidence_and_turns_defensive_when_rotation_opposes():
+    from tests.test_dore_sector_strength import _conf_with, _row
+    from utils.dore_options_engine import DoreOptionsSettings
+
+    def plan(signal):
+        return _conf_with(_row(100, CV1_EntryQuality=66, Sector="IT", SectorStocks=10,
+                       SectorRotation="x", SectorRotationSignal=signal), DoreOptionsSettings())
+
+    flat, with_, against = plan(0.0), plan(1.0), plan(-1.0)
+    sign = 1 if flat.direction == "CE" else -1
+    if sign < 0:
+        with_, against = against, with_
+    assert with_.sector_adj == 5.0 and against.sector_adj == -5.0
+    assert with_.primary.strike == flat.primary.strike
+    assert against.primary.strike == against.conservative.strike
+
+
+def test_transition_uses_the_last_quadrant_not_any_earlier_one():
+    # Lagging -> Improving -> Weakening -> Improving
+    label, _ = classify_trail([99, 99.2, 100.5, 99.8], [99, 100.5, 99.8, 101.5])
+    assert label != "Lagging -> Improving"
+
+
+def test_crossing_still_counts_one_bar_later():
+    assert classify_trail([99, 99.1, 99.2, 99.4], [99.2, 99.6, 100.4, 101])[0] == "Lagging -> Improving"
+
+
+def test_trail_heading_the_wrong_way_gives_no_signal():
+    # crossed into Improving, then the latest step turns down
+    assert classify_trail([99, 99.2, 99.3, 99.1], [99, 100.8, 101.2, 100.4])[1] == 0.0

@@ -444,7 +444,10 @@ def top_dore_trade_plans(
     # [2026-12-08] Sector strength: one number per sector (Sectors page RotationStrength) annotated onto every
     # live_pool row once per cycle; compute_dore_trade_plan() turns it into a bounded confidence tilt.
     # Fail-soft -- on any problem rows just carry no SectorStrength and DORE behaves exactly as before.
-    if settings.enable_sector_strength:
+    if settings.enable_sector_rotation:
+        from utils.sector_rotation_signal import attach_sector_rotation
+        attach_sector_rotation(live_pool)
+    elif settings.enable_sector_strength:
         try:
             _hist = None
             try:
