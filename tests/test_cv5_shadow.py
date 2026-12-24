@@ -148,3 +148,12 @@ def test_rs5_matches_manual_nifty_relative_return():
     assert _leadership(flat, x, None)["rs"] == 7.5
     # With rs5 at zero: mid = 2, short = 1, consistency = 0.
     assert _leadership(flat, {**x, "rs5": 0.0}, None)["rs"] == 3
+
+
+def test_every_table_header_has_hover_text():
+    from utils.cv5_table import _GROUPS, _TIPS, _TOTALS, cv5_table_html
+    keys = {n for n, _, _ in _TOTALS} | {c for _, _, cols in _GROUPS for c, _, _ in cols}
+    assert set(_TIPS) == keys
+    out = cv5_table_html(pd.DataFrame([{"Stock": "X", "cv5_leadership": 70}]))
+    assert out.count("title=") == len(keys)
+    assert "&#10;" in out
