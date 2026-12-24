@@ -435,9 +435,10 @@ def _master_display(master: pd.DataFrame) -> pd.DataFrame:
 def render_sector_rotation_tool(df: pd.DataFrame, sector_stats: pd.DataFrame, history: pd.DataFrame,
                                 rotation_metrics: pd.DataFrame, se_breadth: pd.DataFrame,
                                 se_momentum: pd.DataFrame, icons: dict | None = None,
-                                rrg: pd.DataFrame | None = None, rrg_slot=None) -> None:
+                                rrg: pd.DataFrame | None = None, rrg_slot=None,
+                                stocks_slot=None) -> None:
     """Page body: KPI cards -> [rrg_slot(): the RRG panel, supplied by the page] -> master sector
-    table -> executable/actionable stocks by sector. Titles and the glossary live on the page."""
+    table -> stocks_slot(): the discovery funnel -> scanner picks by sector (toggle). Titles and the glossary live on the page."""
     import streamlit as st
 
     icons = icons or {}
@@ -488,6 +489,9 @@ def render_sector_rotation_tool(df: pd.DataFrame, sector_stats: pd.DataFrame, hi
 
     frag = getattr(st, "fragment", None)
     (frag(_table_ui) if frag else _table_ui)()
+
+    if stocks_slot is not None:
+        stocks_slot()
 
     st.markdown('<div class="sr-panel-title" style="margin-top:16px;">STOCKS TO TRADE, BY SECTOR</div>',
                 unsafe_allow_html=True)
@@ -548,4 +552,6 @@ def render_sector_rotation_tool(df: pd.DataFrame, sector_stats: pd.DataFrame, hi
             st.download_button("⬇️ Download picks (CSV)", p.to_csv(index=False).encode("utf-8"),
                                file_name="sector_picks.csv", mime="text/csv", key="srt_dl")
 
-    (frag(_picks_ui) if frag else _picks_ui)()
+    if st.toggle("Show scanner picks by sector (all Actionable / Executable, unfiltered by the funnel)",
+                 value=False, key="srt_show_board"):
+        (frag(_picks_ui) if frag else _picks_ui)()

@@ -26,6 +26,8 @@ there — no double-fetch when both pages are visited in the same session.
 """
 import logging
 
+import time
+
 import pandas as pd
 import streamlit as st
 import streamlit.components.v1 as components
@@ -119,7 +121,7 @@ class _NotReady(Exception):
 
 
 @st.cache_data(ttl=900, max_entries=4, show_spinner=False)
-def _rrg_cached(run_at: str, n_rows: int, timeframe: str, trail_len: int, _df: pd.DataFrame) -> pd.DataFrame:
+def _rrg_cached(run_at: str, symbols: tuple, timeframe: str, trail_len: int, _df: pd.DataFrame) -> pd.DataFrame:
     from utils.sector_rotation import compute_sector_rrg
     out = compute_sector_rrg(_df, timeframe=timeframe, trail_len=trail_len)
     if out.empty:
@@ -129,7 +131,8 @@ def _rrg_cached(run_at: str, n_rows: int, timeframe: str, trail_len: int, _df: p
 
 def _rrg(run_at: str, df: pd.DataFrame, timeframe: str, trail_len: int) -> pd.DataFrame:
     try:
-        return _rrg_cached(run_at, len(df), timeframe, trail_len, df)
+        return _rrg_cached(run_at, tuple(sorted(df.get("Stock", pd.Series(dtype=str)).astype(str))),
+                           timeframe, trail_len, df)
     except _NotReady:
         return pd.DataFrame()
     except Exception:
@@ -170,6 +173,113 @@ def _render_rrg_section(df_aug: pd.DataFrame, run_at: str) -> None:
 
     frag = getattr(st, "fragment", None)   # st.fragment: streamlit >= 1.37; plain call otherwise
     (frag(_body) if frag else _body)()
+
+
+def _render_rising_section(df_aug: pd.DataFrame, settings: dict | None = None) -> None:
+    """Sector rotation -> rising stocks -> CV4 -> trade plan -> shortlist."""
+    st.markdown('<div class="sr-panel-title" style="margin-top:16px;">STOCK DISCOVERY AND SELECTION</div>',
+                unsafe_allow_html=True)
+
+    def _body():
+        from utils.sector_leaders import (DEFAULT_MIN_RR_PLANNED, DEFAULT_MIN_RR_REMAINING,
+                                          MIN_COVERAGE, MIN_MEMBERS, PHASES, VIEWS, apply_funnel,
+                                          completed_cutoff)
+        from utils.scanner_engine import NIFTY500_SYMBOLS
+        c1, c2, c3, c4 = st.columns([1, 2, 1, 1])
+        view = c1.radio("Timeframe", list(VIEWS), horizontal=True, key="srl_view")
+        phases = c2.multiselect("Sector phases", ["Leading", "Improving", "Weakening", "Lagging"],
+                                default=list(PHASES), key="srl_phases")
+        min_planned = c3.number_input("Min planned R:R", 0.0, 5.0, DEFAULT_MIN_RR_PLANNED, 0.25,
+                                      key="srl_rr_plan", help="(T1 - entry) / (entry - stop)")
+        min_remaining = c4.number_input("Min remaining R:R", 0.0, 5.0, DEFAULT_MIN_RR_REMAINING, 0.25,
+                                        key="srl_rr_now", help="(T1 - price) / (price - stop)")
+        cfg = VIEWS[view]
+        cutoff = completed_cutoff(view, _now_ist())
+        # Universe = full Nifty 500 plus anything else in the scan.
+        symbols = tuple(sorted(set(NIFTY500_SYMBOLS) | set(df_aug["Stock"].astype(str))))
+        try:
+            rising, sectors, load = _rising_cached(symbols, view, cutoff)
+        except _NotReady:
+            st.caption("Price history or Nifty data is not available yet. Try Refresh.")
+            return
+        except Exception:
+            logger.exception("Stock discovery failed (non-fatal)")
+            st.caption("The list could not be built. See the logs.")
+            return
+        # Not cached: always reflects the scan and settings on screen.
+        result = apply_funnel(rising, sectors, df_aug, settings, phases, min_planned, min_remaining)
+        final, dropped, n = result["final"], result["dropped"], result["counts"]
+
+        for col, label, value in zip(st.columns(4), ("1. Sectors in phase", "2. Rising stocks",
+                                                     "3. Passed CV4", "4. Executable candidates"),
+                                     (n["sectors"], n["rising"], n["cv"], n["final"])):
+            col.metric(label, value)
+        st.caption(f"Stages 1-2 use completed {view.lower()} bars up to {cutoff:%d %b %Y}: up over "
+                   f"{cfg['last'][:2]} and {cfg['trend'][:2]}, above the {cfg['ema']}-bar EMA, ahead of Nifty. "
+                   "Stages 3-4 use the latest scan. Phase sets eligibility; strength (0-100) only describes "
+                   "position, so 50 or more does not mean Leading. These phases can differ from the chart "
+                   "above, which includes the current bar. CV5 is shadow only and never filters. Not backtested.")
+        st.caption(f"History loaded for {load['loaded']} of {load['requested']} symbols "
+                   f"in {load['seconds']:.1f}s (when this view was last built).")
+        thin = sectors[~sectors["Covered"].astype(bool)]
+        if not thin.empty:
+            st.caption(f"Left out for thin coverage (under {MIN_COVERAGE:.0%} or {MIN_MEMBERS} members): "
+                       + ", ".join(f"{r.Sector} {r.Used}/{r.Members}" for r in thin.itertuples()))
+
+        pc = st.column_config
+        num = lambda label, fmt="%.2f": pc.NumberColumn(label, format=fmt)
+        cols = {"SectorStrength": num("Sector str.", "%.0f"), "Close": num("Bar close"),
+                "LastChg": num(cfg["last"], "%+.2f"), "TrendChg": num(cfg["trend"], "%+.2f"),
+                "VsNifty": num("vs Nifty %", "%+.2f"), "VsSector": num("vs Sector %", "%+.2f"),
+                "SectorCoverage": pc.TextColumn("Sector coverage", help="Members with data / members"),
+                "TurnoverCr": num("Traded value (Cr)", "%.1f"),
+                "Priority": num("Trade priority", "%.1f"), "Price": num("Price"),
+                "RRPlanned": num("Planned R:R"), "RRRemaining": num("Remaining R:R"),
+                "Entry": num("Entry"), "SL": num("SL"), "T1": num("T1"),
+                "L": num("L (CV4)", "%.0f"), "C": num("C (CV4)", "%.0f"), "EQ": num("EQ (CV4)", "%.0f"),
+                "L5": num("L (CV5 shadow)", "%.0f"), "C5": num("C (CV5 shadow)", "%.0f"),
+                "EQ5": num("EQ (CV5 shadow)", "%.0f")}
+
+        st.markdown("**Final: executable candidates**")
+        if final.empty:
+            st.info("No stock passes all four stages on this view.")
+        else:
+            first = ["Stock", "Sector", "Priority", "Price", "Trigger", "Entry", "SL", "T1", "RRPlanned", "RRRemaining"]
+            st.dataframe(final, hide_index=True, width="stretch", column_config=cols, key="srl_final",
+                         column_order=first + [c for c in final.columns if c not in first])
+            st.download_button("⬇️ Download (CSV)", final.to_csv(index=False).encode("utf-8"),
+                               file_name=f"candidates_{view.lower()}.csv", mime="text/csv", key="srl_dl")
+        with st.expander(f"Rising stocks that did not pass ({len(dropped)})", expanded=False):
+            first = ["Stock", "Sector", "Stage", "Reason"]
+            st.dataframe(dropped, hide_index=True, width="stretch", column_config=cols, key="srl_dropped",
+                         column_order=first + [c for c in dropped.columns if c not in first])
+
+    frag = getattr(st, "fragment", None)
+    (frag(_body) if frag else _body)()
+
+
+@st.cache_data(ttl=900, max_entries=4, show_spinner=False)
+def _rising_cached(symbols: tuple, view: str, cutoff: pd.Timestamp) -> tuple:
+    """Stages 1-2. Every input that changes the result is part of the cache key."""
+    from utils.history_store import get_live_history_cached
+    from utils.scanner_engine import fetch_nifty
+    from utils.sector_leaders import build_rising_stocks
+
+    started = time.perf_counter()
+    history = get_live_history_cached(list(symbols), years=1.0, source="yfinance")
+    nifty = fetch_nifty(period="1y", source="yfinance")
+    if isinstance(nifty, pd.DataFrame):
+        col = next((c for c in ("close", "Close") if c in nifty.columns), None)
+        nifty = nifty[col] if col else None
+    if not history or nifty is None or len(nifty) == 0:
+        raise _NotReady   # not cached, so the next run retries
+    rising, sectors = build_rising_stocks(list(symbols), history, nifty, view, cutoff)
+    if sectors.empty:
+        raise _NotReady
+    load = {"requested": len(symbols), "loaded": len(history), "seconds": time.perf_counter() - started}
+    logger.info("[stock discovery] %s: history %d/%d symbols, %.1fs", view, load["loaded"],
+                load["requested"], load["seconds"])
+    return rising, sectors, load
 
 
 def _timeline_html(timeline: dict) -> str:
@@ -219,9 +329,10 @@ _CALC_ROW_HTML = """
 
 
 def _sector_rotation_analysis_section(df_aug: pd.DataFrame, sector_stats: pd.DataFrame,
-                                       sector_history: pd.DataFrame, as_of, run_at: str) -> None:
+                                       sector_history: pd.DataFrame, as_of, run_at: str,
+                                       settings: dict | None = None) -> None:
     """Sectors page body, one view per fact:
-        KPI cards -> RRG (where money is rotating) -> sector table -> stocks to trade by sector
+        KPI cards -> RRG (where money is rotating) -> sector table -> stock discovery funnel
         -> collapsed: rotation timeline, how it's calculated -> footer."""
     from utils.sector_rotation import (compute_rotation_metrics, compute_rotation_timeline,
                                         compute_sector_breadth,
@@ -240,7 +351,8 @@ def _sector_rotation_analysis_section(df_aug: pd.DataFrame, sector_stats: pd.Dat
     st.markdown('<div class="sr-wrap">', unsafe_allow_html=True)
     render_sector_rotation_tool(df_aug, sector_stats, sector_history, rotation_metrics,
                                 se_breadth, se_momentum, icons=_SR_SECTOR_ICON, rrg=rrg,
-                                rrg_slot=lambda: _render_rrg_section(df_aug, run_at))
+                                rrg_slot=lambda: _render_rrg_section(df_aug, run_at),
+                                stocks_slot=lambda: _render_rising_section(df_aug, settings))
 
     with st.expander("📅 Rotation timeline — sector rank by scan date", expanded=False):
         st.markdown(_timeline_html(timeline), unsafe_allow_html=True)
@@ -272,7 +384,7 @@ def render(settings: dict | None = None) -> None:
     st.markdown(
         '<div style="font-size:1.3rem;font-weight:800;margin-bottom:2px;">🧭 Sector Rotation</div>'
         '<div style="font-size:0.8rem;color:#8b949e;margin-bottom:14px;">'
-        'Where money is rotating, which sectors are strongest, and the executable stocks inside them.</div>',
+        'Where money is rotating, which sectors are strongest, and the rising stocks inside them.</div>',
         unsafe_allow_html=True,
     )
 
@@ -281,6 +393,9 @@ def render(settings: dict | None = None) -> None:
         _refresh = st.button("🔄 Refresh", key="btn_sectors_refresh",
                               help="Reload the latest completed scan from Supabase")
 
+    if _refresh:
+        _rising_cached.clear()
+        _rrg_cached.clear()
     if _refresh or "dash_scan_df" not in st.session_state:
         from utils.snapshot_cache import get_snapshot, get_snapshot_df
         _full = get_snapshot("live_scanner")
@@ -327,4 +442,4 @@ def render(settings: dict | None = None) -> None:
         logger.exception("Sector Rotation persistence (load) failed (non-fatal)")
 
     _as_of = pd.to_datetime(run_at).tz_convert(_IST) if run_at else _now_ist()
-    _sector_rotation_analysis_section(df_aug, sector_stats, sector_history, _as_of, run_at)
+    _sector_rotation_analysis_section(df_aug, sector_stats, sector_history, _as_of, run_at, settings)
