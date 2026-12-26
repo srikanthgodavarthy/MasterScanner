@@ -5977,6 +5977,128 @@ _FO_SCAN_REFRESH_SECS = 60  # [2026-07-25 ops fix] was 30 — matches the produc
                             # once per open browser session, every tick
 
 
+def _index_scalp_table_html(results: dict, as_of=None) -> str:
+    """[2026-12-22, SG request; 2026-12-23 review] Index Scalp lane table -- one row per index: a live signal or an
+    explicit 'no signal' reason. INDEX levels (rule-based, exact) are the primary levels; the premium stop /
+    targets are delta-only ESTIMATES and are shown as such (rounded, with a tilde). Entry is the observed ask.
+    R:R is shown gross and net of slippage, spread and charges. Pure: takes compute_index_scalps() output."""
+    def _money(v):
+        return f"₹{float(v):,.2f}" if v is not None else "—"
+
+    def _est(v):
+        return f"≈ ₹{float(v):,.1f}" if v is not None else "—"
+
+    def _pts(v):
+        return f"{float(v):,.0f}" if v is not None else "—"
+
+    arrow = {1: ('<span style="color:#3fb950;">▲</span>'), -1: ('<span style="color:#f85149;">▼</span>'),
+             0: ('<span style="color:var(--muted);">•</span>')}
+    est_tip = html.escape("Delta-only estimate: ignores gamma and theta, so the real premium at the index level "
+                          "will differ. The index levels are the rule; use these as a rough guide.")
+    headers = [("Index", ""), ("Signal", ""),
+               ("Since", "Start of the current entry window (first qualifying 5-minute bar, or the resumption after a pullback to EMA9); the exit-by time is measured from it"),
+               ("Spot", "Last completed 5-minute close"), ("Contract", ""),
+               ("Entry (ask)", "Observed ask at the last refresh -- a real quote, not an estimate"),
+               ("Index stop / T1 / T2", "Rule-based levels from 5-minute ATR (stop 1.0x, T1 1.5x, T2 3.0x)"),
+               ("≈ Stop", est_tip), ("≈ T1", est_tip), ("≈ T2", est_tip),
+               ("R:R gross / net", "Gross uses the estimated levels with no friction; net adds slippage, half the "
+                                   "spread on the exit and percentage charges (flat brokerage only if a lot size is configured)"),
+               ("Delta", ""), ("Spread", ""), ("Exit by", "Anchored to the window start -- a refresh does not move it"),
+               ("Why / notes", "")]
+    head = "".join((f'<th title="{html.escape(t)}" style="cursor:help;">{h}</th>' if t else f"<th>{h}</th>")
+                   for h, t in headers)
+    ncol = len(headers)
+    rows = []
+    for index in ("NIFTY", "BANKNIFTY", "SENSEX"):
+        r = (results or {}).get(index)
+        if not r:
+            rows.append(f'<tr class="ap-row"><td style="font-weight:700;">{index}</td>'
+                        f'<td colspan="{ncol - 1}" style="color:var(--muted);">No read this refresh</td></tr>')
+            continue
+        dr = r.get("direction_read") or {}
+        notes = list(dr.get("feed_notes") or [])
+        if r.get("status") != "SIGNAL":
+            votes = dr.get("votes") or {}
+            vtxt = " ".join(f"{html.escape(k)}{arrow.get(v, '')}" for k, v in votes.items()) if votes else ""
+            ntxt = (" &nbsp;·&nbsp; " + html.escape(" · ".join(notes))) if notes else ""
+            rows.append(
+                f'<tr class="ap-row"><td style="font-weight:700;">{index}</td>'
+                f'<td style="color:var(--muted);font-weight:700;">NO SIGNAL</td>'
+                f'<td colspan="{ncol - 2}" style="color:var(--muted);">{html.escape(str(r.get("reason") or ""))}'
+                f'{(" &nbsp;·&nbsp; " + vtxt) if vtxt else ""}{ntxt}</td></tr>')
+            continue
+        c, lv, d = r["contract"], r["levels"], r["direction"]
+        il, pr = lv["index"], lv["premium"]
+        col = "#3fb950" if d == "CE" else "#f85149"
+        votes = " ".join(f"{html.escape(k)}{arrow.get(v, '')}" for k, v in (r.get("votes") or {}).items())
+        if r.get("expiry_day"):
+            notes.insert(0, "⚠ expiry day: extreme gamma/theta")
+        if pr.get("loss_capped"):
+            notes.append("stop capped at 35% of premium")
+        if not pr.get("delta_known"):
+            notes.append("delta estimated")
+        if not lv["costs"].get("brokerage_included"):
+            notes.append("flat brokerage not in net R:R (lot size not set)")
+        why = votes + ((" · " + html.escape(" · ".join(notes))) if notes else "")
+        dte = r.get("dte")
+        spread = c.get("spread_pct")
+        trend = r.get("trend_since")
+        rearmed = trend is not None and r["since"] > trend
+        rows.append(
+            "<tr class=\"ap-row\">"
+            f'<td style="font-weight:700;">{index}</td>'
+            f'<td style="font-weight:700;color:{col};white-space:nowrap;">BUY {d}</td>'
+            f'<td>{r["since"]:%H:%M}<div style="font-size:11px;color:var(--muted);">{int(r.get("age_bars") or 0)} bars old'
+            f'{(f" · trend since {trend:%H:%M}") if rearmed else ""}</div></td>'
+            f'<td>{_pts(r.get("spot"))}</td>'
+            f'<td style="white-space:nowrap;">{index} {c["strike"]:g} {d}'
+            f'<div style="font-size:11px;color:var(--muted);">exp {html.escape(str(r.get("expiry") or ""))}'
+            f'{f" ({dte}d)" if dte is not None else ""}</div></td>'
+            f'<td style="font-weight:700;">{_money(pr["entry"])}</td>'
+            f'<td style="white-space:nowrap;font-weight:700;">{_pts(il["stop"])} / {_pts(il["t1"])} / {_pts(il["t2"])}'
+            f'<div style="font-size:11px;font-weight:400;color:var(--muted);">{il["stop_pts"]:g} / {il["t1_pts"]:g} / {il["t2_pts"]:g} pts</div></td>'
+            f'<td style="color:#f85149;" title="{est_tip}">{_est(pr["stop_est"])}</td>'
+            f'<td style="color:#3fb950;" title="{est_tip}">{_est(pr["t1_est"])}</td>'
+            f'<td style="color:#3fb950;" title="{est_tip}">{_est(pr["t2_est"])}</td>'
+            f'<td>{lv["rr_gross"]:.2f} / {lv["rr_net"]:.2f}</td>'
+            f'<td>{pr["delta_used"]:.2f}</td>'
+            f'<td>{(f"{spread:.1f}%" if spread is not None else "—")}</td>'
+            f'<td>{r["time_stop"]:%H:%M}</td>'
+            f'<td style="font-size:11px;">{why}</td>'
+            "</tr>")
+    foot = ""
+    if as_of is not None:
+        foot = (f'<div style="font-size:11px;color:var(--muted);margin-top:4px;">Updated {as_of:%H:%M:%S} IST · '
+                f'refreshes every {_FO_SCAN_REFRESH_SECS}s · completed 5-minute bars only · index levels are '
+                f'rule-based, premium levels are estimates; exit at the time stop if neither is hit. '
+                f'Not backtested -- see scripts/replay_index_scalp.py.</div>')
+    return ('<div style="overflow-x:auto;">'
+            f'<table class="ap-table"><thead><tr>{head}</tr></thead><tbody>{"".join(rows)}</tbody></table></div>{foot}')
+
+
+def _index_scalp_panel():
+    """Index Scalp lane (NIFTY / BANKNIFTY / SENSEX), rendered above the swing DORE section. Independent of the
+    swing engine and fully fail-soft: any error here is logged and the rest of the page is unaffected."""
+    try:
+        from utils.nse_calendar import ist_today, is_trading_day
+        from utils.time_utils import is_market_hours_ist, now_ist
+        st.markdown("#### ⚡ Index Scalp — NIFTY · BANKNIFTY · SENSEX")
+        if not (is_trading_day(ist_today()) and is_market_hours_ist()):
+            st.caption("Market closed — intraday scalp signals run 09:30–14:45 IST on trading days.")
+            return
+        from utils.index_scalp import cached_index_scalps
+        results = cached_index_scalps()
+        st.markdown(_index_scalp_table_html(results, now_ist()), unsafe_allow_html=True)
+    except Exception:
+        logger.exception("[scanner] Index Scalp panel failed to render (non-fatal)")
+        st.caption("Index Scalp is unavailable this refresh (details are in the log).")
+
+
+@st.fragment(run_every=_FO_SCAN_REFRESH_SECS)
+def _index_scalp_fragment():
+    _index_scalp_panel()
+
+
 @st.fragment(run_every=_FO_SCAN_REFRESH_SECS)
 def _dore_options_panel():
     """
@@ -6380,6 +6502,7 @@ def render(settings: dict | None = None):
     # columns, so it renders unconditionally here (not gated on
     # _scan_df_for_page being non-empty). See utils.dore_fo_screener
     # docstring.
+    _index_scalp_fragment()      # [2026-12-22] intraday index scalp lane, above the swing DORE section
     _dore_options_panel()
 
 
