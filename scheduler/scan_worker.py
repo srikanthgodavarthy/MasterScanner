@@ -381,6 +381,10 @@ def _run_loop(name: str, section: str, interval_secs: int, compute_fn, to_payloa
             from utils.scan_health_monitor import job_memory_delta
             with job_memory_delta(name):
                 raw = compute_fn()
+            if section is None:
+                # Job persists its own state; no snapshot to write.
+                time.sleep(max(1.0, interval_secs - (time.time() - started)))
+                continue
             payload, row_count = to_payload(raw)
             scan_id = save_snapshot(section, payload=payload, row_count=row_count, status="completed")
             if scan_id:
@@ -399,7 +403,8 @@ def _run_loop(name: str, section: str, interval_secs: int, compute_fn, to_payloa
         except Exception as exc:
             logger.exception("[%s] compute failed", name)
             try:
-                save_snapshot(section, payload=None, status="failed", error=f"{exc}\n{traceback.format_exc()[-2000:]}")
+                if section is not None:
+                    save_snapshot(section, payload=None, status="failed", error=f"{exc}\n{traceback.format_exc()[-2000:]}")
             except Exception:
                 logger.exception("[%s] failed to even record the failure", name)
 
@@ -498,11 +503,6 @@ def _index_scalp_compute():
     return cached_index_scalps()
 
 
-def _index_scalp_payload(raw: dict):
-    status = {k: v.get("status") for k, v in (raw or {}).items()}
-    return {"status": status}, len(status)
-
-
 # JOBS covers only the single-call jobs that run through the generic
 # _run_loop. live_scanner is intentionally NOT here — it runs via
 # _run_live_scanner_loop on its own dedicated thread (see main() and
@@ -539,7 +539,7 @@ JOBS = [
     # to "dore_technical_plans" (produced once per live_scanner cycle,
     # not by this job) and refreshes only market-dependent fields.
     ("dore_live_state",     "dore_live_state",     60,  _dore_live_state_compute,     _dore_live_state_payload),
-    ("index_scalp",         "index_scalp",         60,  _index_scalp_compute,         _index_scalp_payload),
+    ("index_scalp",         None,                  60,  _index_scalp_compute,         None),
     # ("index_dore",          "index_dore",          60,  _index_dore_compute,          _index_dore_payload),
 ]
 
