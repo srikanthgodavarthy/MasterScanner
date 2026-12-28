@@ -81,7 +81,7 @@ def test_costs_caveat_appears_once_in_the_footer_not_on_every_row():
     r, now = _signal()
     h = scanner._index_scalp_table_html({"NIFTY": r, "SENSEX": copy.deepcopy(r)}, now)
     assert h.count("flat brokerage") == 1
-    assert "completed 5-minute bars only" in h and "replay_index_scalp.py" in h and "delta-only estimates" in h
+    assert "completed 5-minute bars only" in h and "replay_index_scalp.py" in h and "Black-Scholes estimates" in h
 
 
 def test_exit_by_shows_anchored_deadline_and_window_start_and_trend_when_rearmed():
@@ -140,5 +140,5 @@ def test_pnl_cell_and_tooltip():
     r, now = _signal()
     sc.anchor_entry(r, _chain_for(_day(-4.0, 36)), now, {})
     h = scanner._index_scalp_table_html({"NIFTY": r}, now)
-    assert "Delta-only indicative estimate; not an executable premium target" in h
+    assert "Greek-adjusted indicative estimate (IV held flat); not an executable premium target" in h
     assert f"{r['pnl_pct']:.2f}".lstrip("-") in _cells(h)[9] and f"seen {now:%H:%M}" in _cells(h)[5]

@@ -47,8 +47,8 @@ ENTRY WINDOWS AND THE TIME STOP -- anchored, never extended by a refresh
 
 LEVELS
     * INDEX levels (stop 1.0x, T1 1.5x, T2 3.0x of 5m ATR, from the last completed close) are the rule.
-    * PREMIUM stop / T1 / T2 are delta-only ESTIMATES (they ignore gamma and theta), rounded to ~Rs0.5 and
-      labelled as estimates. Entry is the observed ask.
+    * PREMIUM stop / T1 / T2 are Black-Scholes repricing ESTIMATES (delta, gamma, theta; IV held flat).
+      Execution grade D, or no delta / IV, means no signal. Probabilities come from a driftless model.
     * An unfilled opposing 5m fair value gap adjusts the underlying targets BEFORE the R:R gates (see
       apply_fvg_target_cap(), shared with replay). Usable room = distance to the near edge minus a buffer:
       T1 is kept, capped, or (below t1_min_atr) the setup is rejected; T2 is kept, capped, or (below
@@ -77,6 +77,8 @@ from datetime import date, datetime, time, timedelta
 from typing import Callable, Optional
 
 import pandas as pd
+
+from utils import option_analytics as oa
 
 logger = logging.getLogger(__name__)
 
@@ -660,6 +662,7 @@ def pick_contract(chain_rows: list, direction: str, spot: float, index: str,
             "strike": strikes[i], "ltp": ltp, "bid": bid, "ask": ask, "mid": mid, "spread_pct": spread,
             "delta": dabs, "gamma": _num(g.get("gamma")), "iv": _num(g.get("iv")), "oi": oi, "volume": vol,
             "instrument_key": leg.get("instrument_key"), "delta_known": dabs is not None,
+            "bid_qty": _num(md.get("bid_qty")), "ask_qty": _num(md.get("ask_qty")),
             "dist_atm": abs(strikes[i] - spot), "chain_spot": chain_spot,
         })
     if not cands:
@@ -698,7 +701,7 @@ def round_trip_fees_per_unit(buy_value: float, sell_value: float, index: str,
 
 def build_levels(direction: str, spot: float, atr: float, contract: dict,
                  settings: ScalpSettings = DEFAULT_SETTINGS, index: str = "",
-                 fvg: Optional[dict] = None) -> tuple:
+                 fvg: Optional[dict] = None, pricing: Optional[dict] = None) -> tuple:
     """(levels | None, reason). levels = {"index": exact rule levels, "premium": observed quote + delta-only
     ESTIMATES, "rr_gross", "rr_net", "costs"}. See the module docstring."""
     S = settings
@@ -716,6 +719,41 @@ def build_levels(direction: str, spot: float, atr: float, contract: dict,
     sl_raw = max(entry - d * stop_pts, entry * (1.0 - S.max_loss_pct))
     t1_raw = entry + d * t1_pts
     t2_raw = None if t2_pts is None else entry + d * t2_pts
+    analytics, method = None, "delta-only (ignores gamma and theta)"
+    if pricing is not None:           # full repricing: delta, gamma, theta and vega together
+        spot_now, years, window = pricing["spot"], pricing["years"], pricing["minutes"]
+        is_call, k, mid = direction == CE, contract["strike"], contract.get("mid") or entry
+        iv = oa.implied_vol(mid, spot_now, k, years, is_call) if years else None
+        if iv is None:
+            iv = (_num(contract.get("iv")) or 0.0) / 100.0 or None
+        if iv is None or not years:
+            return None, "No usable implied volatility -- the premium cannot be projected, so no trade qualifies"
+        sign = 1.0 if is_call else -1.0
+
+        def project(points, minutes, iv_shift=0.0):
+            return oa.project_premium(mid, spot_now, spot_now + sign * points, k, years, iv, is_call,
+                                      minutes, iv_shift) - mid
+        sl_raw = max(entry + project(-stop_pts, window / 2.0), entry * (1.0 - S.max_loss_pct))
+        t1_raw = entry + project(t1_pts, window / 2.0)
+        t2_raw = None if t2_pts is None else entry + project(t2_pts, window)
+        method = "Black-Scholes repricing (delta, gamma, theta; IV held flat)"
+        sigma = pricing["atr"] / oa.ATR_PER_SIGMA * math.sqrt(window / 5.0)
+        probs = oa.barrier_probabilities(t1_pts, stop_pts, sigma) or {}
+        ref_iv = pricing.get("atm_iv")
+        fair = oa.bs_price(spot_now, k, years, ref_iv, is_call) if ref_iv else None
+        ex = oa.execution_quality(bid, ask, contract.get("bid_qty"), contract.get("ask_qty"),
+                                  contract.get("volume"), contract.get("oi"), S.lot_size.get(index) or 0)
+        if ex["grade"] == "D":
+            return None, "Execution quality D: " + (", ".join(ex["notes"]) or f"spread {ex['spread_pct']:.1f}%")
+        analytics = {
+            "iv": round(iv * 100, 2), "atm_iv": round(ref_iv * 100, 2) if ref_iv else None,
+            "rich_pct": round((mid / fair - 1) * 100, 1) if fair and fair > 0.5 else None,
+            "greeks": {n: round(v, 6) for n, v in oa.bs_greeks(spot_now, k, years, iv, is_call).items()},
+            "p_t1": round(probs["target"], 3) if probs else None,
+            "p_sl": round(probs["stop"], 3) if probs else None,
+            "exec_grade": ex["grade"], "exec_notes": ex["notes"],
+            "t1_iv_down_1pt": round(entry + project(t1_pts, window / 2.0, -1.0), 2),
+        }
     risk, reward = entry - sl_raw, t1_raw - entry
     if risk <= 0 or sl_raw <= 0:
         return None, "Stop could not be placed below the entry premium"
@@ -741,14 +779,33 @@ def build_levels(direction: str, spot: float, atr: float, contract: dict,
         "premium": {
             "entry": round(round(entry / 0.05) * 0.05, 2), "bid": bid, "ltp": ltp,
             "stop_est": _round_to(sl_raw, step), "t1_est": _round_to(t1_raw, step), "t2_est": None if t2_raw is None else _round_to(t2_raw, step),
-            "method": "delta-only (ignores gamma and theta)", "delta_used": d,
+            "method": method, "delta_used": d,
             "delta_known": True,
-            "loss_capped": (entry - d * stop_pts) < entry * (1.0 - S.max_loss_pct),
+            "loss_capped": sl_raw <= entry * (1.0 - S.max_loss_pct) + 1e-9,
         },
-        "rr_gross": round(rr_gross, 2), "rr_net": round(rr_net, 2),
+        "rr_gross": round(rr_gross, 2), "rr_net": round(rr_net, 2), "analytics": analytics,
         "costs": {"slippage_pct_per_side": S.slippage_pct, "half_spread": round(half_spread, 2),
                   "fees_per_unit_target": round(fee_t, 3), "brokerage_included": brokerage_in},
     }, ""
+
+
+def _pricing(chain_rows: list, expiry, dr: dict, now: datetime) -> dict:
+    """Inputs for the premium projection: spot, time to expiry, minutes left in the window, ATR and ATM IV."""
+    spot = dr["close"]
+    years = oa.years_to_expiry(expiry, now)
+    ivs = []
+    if years and chain_rows:
+        row = min(chain_rows, key=lambda r: abs((_num(r.get("strike_price")) or 0.0) - spot))
+        for leg, is_call in (("call_options", True), ("put_options", False)):
+            md = (row.get(leg) or {}).get("market_data") or {}
+            bid, ask = _num(md.get("bid_price")), _num(md.get("ask_price"))
+            v = oa.implied_vol((bid + ask) / 2, spot, _num(row.get("strike_price")), years, is_call) \
+                if bid and ask else None
+            if v:
+                ivs.append(v)
+    left = (pd.Timestamp(dr["time_stop"]) - pd.Timestamp(now)).total_seconds() / 60.0
+    return {"spot": spot, "years": years, "minutes": max(left, 5.0), "atr": dr["atr"],
+            "atm_iv": sum(ivs) / len(ivs) if ivs else None}
 
 
 # ══════════════════════════════════════════════════════════════════
@@ -784,7 +841,8 @@ def evaluate_index(index: str, idx_df: pd.DataFrame, fut_df: Optional[pd.DataFra
     if contract is None:
         res.update(reason=why, direction=dr["direction"])
         return res
-    levels, why = build_levels(dr["direction"], dr["close"], dr["atr"], contract, S, index, dr["fvg"])
+    levels, why = build_levels(dr["direction"], dr["close"], dr["atr"], contract, S, index, dr["fvg"],
+                               _pricing(rows, expiry, dr, now))
     if levels is None:
         res.update(reason=why, direction=dr["direction"])
         return res

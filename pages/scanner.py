@@ -5870,6 +5870,39 @@ def _render_dore_inactive_remove_controls(rows_df: pd.DataFrame) -> None:
                   on_click=_remove_inactive_dore_plans, args=([r.get("contract_key")],))
 
 
+def _render_option_analytics(dore_rows: list) -> None:
+    """IV, probabilities, execution, skew, term structure, spread alternative and book Greeks. On demand only."""
+    try:
+        with st.expander("📊 Option analytics & portfolio Greeks", expanded=False):
+            if not st.button("Load from live chains", key="load_option_analytics"):
+                st.caption("Uses up to 3 Upstox calls per underlying, only when you press the button.")
+                return
+            from utils import option_analytics_live as live
+            from utils.index_scalp_persistence import default_store
+            from utils.time_utils import now_ist
+            try:
+                store = default_store()
+                scalps = store.load_open() if store else []
+            except Exception:
+                logger.warning("[scanner] scalp plans unavailable for portfolio Greeks", exc_info=True)
+                scalps = []
+                st.caption("Index Scalp positions could not be read and are NOT in the totals.")
+            rows, book = live.load(dore_rows, scalps, now_ist().replace(tzinfo=None))
+            a, b, c, d = st.columns(4)
+            a.metric("₹ delta per 1% move", f"{book['delta_rs_per_1pct_nifty']:,.0f}")
+            b.metric("₹ theta per day", f"{book['theta_rs_per_day']:,.0f}")
+            c.metric("₹ vega per IV point", f"{book['vega_rs_per_iv_pt']:,.0f}")
+            d.metric("Positions counted", f"{book['n_in_delta']}/{book['n_plans']}")
+            st.caption("Entered positions, one lot each; beta taken as 1."
+                       + (f" Lot size unknown (per unit): {', '.join(book['lot_defaulted'])}." if book["lot_defaulted"] else ""))
+            if rows:
+                st.dataframe(pd.DataFrame(rows), hide_index=True, use_container_width=True)
+                st.caption("Model estimates, not calibrated. Target / stop here are +1 / -0.7 sigma over up to 2 days.")
+    except Exception:
+        logger.exception("[scanner] option analytics failed (non-fatal)")
+        st.caption("Option analytics unavailable.")
+
+
 def _render_dore_options_active_plans_tab() -> None:
     """[2026-08-01] DORE Options Engine — Active Plans tab. Reads every
     currently-OPEN DoreOptionsPlan straight from Supabase
@@ -5963,6 +5996,7 @@ def _render_dore_options_active_plans_tab() -> None:
             else:
                 st.markdown(_dore_options_active_plans_table_html(prev_df), unsafe_allow_html=True)
         _render_dore_greeks_detail([r for r in active_all if r.get("status") == "ACTIVE"])
+        _render_option_analytics(all_rows)
         if overflow_rows:
             try:
                 with st.expander(f"➕ More active plans ({len(overflow_rows)})", expanded=False):
@@ -6015,7 +6049,7 @@ def _index_scalp_table_html(results: dict, as_of=None) -> str:
     """[2026-12-22, SG request; 2026-12-23 review; 2026-12-28 layout] Index Scalp table, laid out like the DORE
     Active Plans table: index price with its day change, strike + direction, distance to strike (OTM / ITM),
     vote agreement, then premium entry / stop / targets as the headline numbers. Honesty rules from the
-    review still hold: the premium stop and targets are delta-only ESTIMATES (marked in the header and tooltip),
+    review still hold: the premium stop and targets are model ESTIMATES (marked in the header and tooltip),
     the exact rule-based INDEX levels sit under each one, entry is the observed ask, R:R is net of costs with the
     gross figure beneath. Pure: takes compute_index_scalps() output."""
     from datetime import datetime as _dt, timedelta
@@ -6051,7 +6085,7 @@ def _index_scalp_table_html(results: dict, as_of=None) -> str:
     def _votes(votes):
         return " ".join(f"{vote_names.get(k, html.escape(k))}{arrow.get(v, '')}" for k, v in (votes or {}).items())
 
-    est = html.escape("Delta-only indicative estimate; not an executable premium target")
+    est = html.escape("Greek-adjusted indicative estimate (IV held flat); not an executable premium target")
     dash = '<td style="color:var(--muted);">—</td>'
 
     def _cmp(dr):
@@ -6159,6 +6193,12 @@ def _index_scalp_table_html(results: dict, as_of=None) -> str:
             sg = "+" if pnl > 0 else "-" if pnl < 0 else ""
             pnl_c = f'<span style="color:{pc};">{sg}₹{abs(pnl):,.2f} ({sg}{abs(r["pnl_pct"]):.2f}%)</span>'
         rr_c = pnl_c + _sub(f"Net R:R {lv['rr_net']:.2f} · gross {lv['rr_gross']:.2f}")
+        an = lv.get("analytics") or {}
+        if an:
+            if an.get("p_t1") is not None:
+                rr_c += _sub(f"P(T1 first) {an['p_t1']:.0%} · P(SL first) {an['p_sl']:.0%}")
+            rich = f" · {an['rich_pct']:+.0f}% vs ATM IV" if an.get("rich_pct") is not None else ""
+            entry_sub += _sub(f"IV {an['iv']:.1f}{rich} · Exec {an['exec_grade']}")
         rows.append(
             f'<tr class="ap-row">{name}{cmp_cell}'
             f'<td style="white-space:nowrap;">{sig}</td>'
@@ -6176,7 +6216,7 @@ def _index_scalp_table_html(results: dict, as_of=None) -> str:
         any_sig = any((x or {}).get("status") == "SIGNAL" for x in (results or {}).values())
         lot_note = (" Net R:R excludes flat brokerage until a lot size is set in ScalpSettings." if any_sig else "")
         foot = (f'<div style="font-size:11px;color:var(--muted);margin-top:4px;line-height:1.5;">'
-                f'<b>≈</b> premium stop / targets are delta-only estimates (no gamma or theta); the <b>INDEX</b> line '
+                f'<b>≈</b> premium stop / targets are Black-Scholes estimates (delta, gamma, theta; IV flat); the <b>INDEX</b> line '
                 f'under each is the exact rule: stop 1.0× / T1 1.5× / T2 3.0× of 5-minute ATR, targets adjusted short of an unfilled opposing FVG. Entry and levels are '
                 f'locked when first seen. Exit at the time stop if neither is hit.'
                 f'{lot_note}<br>'
