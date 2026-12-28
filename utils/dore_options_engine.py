@@ -55,6 +55,7 @@ from typing import Optional, Sequence
 
 import pandas as pd
 
+from utils.pct_change import fresh_pct_chg
 from utils.smc_engine import BULLISH, OrderBlock   # noqa: F401 (OrderBlock imported for type use)
 from utils.option_pop import breakeven_pop, probability_itm
 
@@ -497,6 +498,18 @@ class DoreOptionsSettings:
     oi_wall_blocked_adj: float = -8.0          # opposing wall between spot and strike
     oi_wall_supported_adj: float = 4.0         # supporting wall within the distance below
     oi_wall_support_max_dist_pct: float = 3.0
+    # [PCR as confirmation / positioning context] The strike-zone PCR change, call / put OI writing or
+    # unwinding and the underlying's day move are read TOGETHER and outweigh the absolute PCR level
+    # (+/-15 vs +/-5 on the 0-100 OI-quality sub-score). PCR never gates a trade: the index-only
+    # conflict demotion is off while this is on. Magnitudes are PROVISIONAL, not fitted.
+    # False restores the previous behaviour exactly.
+    enable_pcr_flow_context: bool = True
+    pcr_level_adj: float = 5.0                 # absolute chain PCR supports / conflicts
+    pcr_flow_oi_adj: float = 10.0              # writing / unwinding agrees or disagrees with the trade
+    pcr_flow_change_adj: float = 5.0           # zone PCR change confirms that same read
+    pcr_flow_min_price_chg_pct: float = 0.3    # |underlying day change| to read a price direction
+    pcr_flow_min_oi_chg_pct: float = 5.0       # |zone OI change| to count as writing / unwinding
+    pcr_flow_min_pcr_chg_pct: float = 5.0      # |zone PCR change| to count as confirmation
 
     # ── Stage 8: Final DORE Score weights (Improvement #8 —
     #    MasterScanner's own signals dominate; sums to 100) ─────
@@ -924,6 +937,7 @@ class MasterScannerSignal:
     pivot_high_dist:        float = 0.0     # % distance from the last pivot high (>0 = above/past it)
     ema20_pct_dist:         float = 0.0
     price_move_since_setup: float = 0.0     # % moved since the setup was first flagged
+    underlying_chg_pct:     Optional[float] = None   # underlying's day change; None = unknown
     bars_since_setup:       int   = 0
     trend_age_bars:         int   = 0       # how long the current trend has been running — kept for
                                              # display/diagnostics only; NOT a scoring input for
@@ -1069,6 +1083,7 @@ class MasterScannerSignal:
             pivot_high_dist=float(row.get("PivotDist") or 0.0),
             ema20_pct_dist=float(row.get("EMA20Dist") or 0.0),
             price_move_since_setup=float(row.get("MoveSince") or 0.0),
+            underlying_chg_pct=fresh_pct_chg(row),
             bars_since_setup=int(row.get("BarsSince") or 0),
             trend_age_bars=int(row.get("TrendAge") or 0),
             ema20_slope=float(row.get("EMA Slope") or 0.0),
@@ -4023,9 +4038,70 @@ def strike_oi_context(
     }
 
 
+def pcr_flow_context(
+    strike: float, dir_: str, chain: OptionChainSnapshot, price_chg_pct: Optional[float],
+    settings: DoreOptionsSettings,
+) -> dict:
+    """Positioning context around `strike` (+/- strike_zone_halfwidth steps), OI now vs previous session.
+
+    Price up: put OI added (put writing) or call OI cut (call unwinding) is bullish.
+    Price down: call OI added (call writing) or put OI cut (put unwinding) is bearish.
+    The PCR change only adds weight when it confirms that read; it never scores on its own.
+    Only strikes with both previous-session OI values are summed. No data -> adj 0."""
+    out = {"pcr": None, "pcr_prev": None, "pcr_chg_pct": None, "ce_oi_chg_pct": None,
+           "pe_oi_chg_pct": None, "price_chg_pct": price_chg_pct, "adj": 0.0, "reasons": []}
+    step = chain.strike_interval or 0.0
+    if step <= 0:
+        return out
+    reach = settings.strike_zone_halfwidth * step + 1e-6
+    ce = pe = ce_prev = pe_prev = 0.0
+    for k, r in chain.strike_premiums.items():
+        if abs(k - strike) <= reach and r.get("ce_prev_oi") and r.get("pe_prev_oi"):
+            ce += float(r.get("ce_oi") or 0.0)
+            pe += float(r.get("pe_oi") or 0.0)
+            ce_prev += float(r["ce_prev_oi"])
+            pe_prev += float(r["pe_prev_oi"])
+    if not (ce > 0 and ce_prev > 0 and pe_prev > 0):
+        return out
+    pcr, pcr_prev = pe / ce, pe_prev / ce_prev
+    ce_chg, pe_chg = (ce / ce_prev - 1.0) * 100.0, (pe / pe_prev - 1.0) * 100.0
+    pcr_chg = (pcr / pcr_prev - 1.0) * 100.0
+    out.update(pcr=round(pcr, 2), pcr_prev=round(pcr_prev, 2), pcr_chg_pct=round(pcr_chg, 1),
+               ce_oi_chg_pct=round(ce_chg, 1), pe_oi_chg_pct=round(pe_chg, 1))
+    if price_chg_pct is None or abs(price_chg_pct) < settings.pcr_flow_min_price_chg_pct:
+        return out
+    bias = 1 if price_chg_pct > 0 else -1
+    min_oi = settings.pcr_flow_min_oi_chg_pct
+    flows = []
+    if bias > 0:
+        if pe_chg >= min_oi:
+            flows.append("put writing")
+        if ce_chg <= -min_oi:
+            flows.append("call unwinding")
+    else:
+        if ce_chg >= min_oi:
+            flows.append("call writing")
+        if pe_chg <= -min_oi:
+            flows.append("put unwinding")
+    if not flows:
+        return out
+    adj = settings.pcr_flow_oi_adj
+    confirmed = pcr_chg * bias >= settings.pcr_flow_min_pcr_chg_pct
+    if confirmed:
+        adj += settings.pcr_flow_change_adj
+    agrees = bias == (1 if dir_ == CE else -1)
+    out["adj"] = adj if agrees else -adj
+    out["reasons"] = [
+        f"Positioning {'confirms' if agrees else 'is against'} {dir_}: {' + '.join(flows)}, "
+        f"price {price_chg_pct:+.1f}%, zone PCR {pcr_prev:.2f} to {pcr:.2f}"
+        f"{'' if confirmed else ' (PCR change not confirming)'}"]
+    return out
+
+
 def validate_oi_liquidity(
     strike: float, dir_: str, chain: OptionChainSnapshot, settings: DoreOptionsSettings,
     spot: Optional[float] = None,
+    underlying_chg_pct: Optional[float] = None,
 ) -> tuple[bool, float, list[str]]:
     row = chain.strike_premiums.get(strike) or chain.strike_premiums.get(round(strike, 2))
     strike_oi = (row or {}).get("ce_oi" if dir_ == CE else "pe_oi", 0.0) or 0.0
@@ -4053,27 +4129,30 @@ def validate_oi_liquidity(
     # "neutral-to-mixed" a truly in-between PCR gets. -20 mirrors the
     # +20 reward for a supporting PCR (symmetric), vs -10 for genuine
     # ambiguity.
+    flow_on = settings.enable_pcr_flow_context
+    support_pts = settings.pcr_level_adj if flow_on else 20
+    mixed_pts = 0 if flow_on else 10
     if chain.pcr is not None:
         if dir_ == CE and chain.pcr >= settings.pcr_bullish_min:
-            score += 20
+            score += support_pts
             reasons.append(f"PCR {chain.pcr:.2f} supports CE (put writing / support)")
         elif dir_ == PE and chain.pcr <= settings.pcr_bearish_max:
-            score += 20
+            score += support_pts
             reasons.append(f"PCR {chain.pcr:.2f} supports PE (call writing / resistance)")
         elif dir_ == PE and chain.pcr >= settings.pcr_bullish_min:
-            score -= 20
+            score -= support_pts
             reasons.append(
                 f"PCR {chain.pcr:.2f} CONFLICTS with PE (crosses CE-bullish bar "
                 f"{settings.pcr_bullish_min:.2f} -- put writers building support, not resistance)"
             )
         elif dir_ == CE and chain.pcr <= settings.pcr_bearish_max:
-            score -= 20
+            score -= support_pts
             reasons.append(
                 f"PCR {chain.pcr:.2f} CONFLICTS with CE (crosses PE-bearish bar "
                 f"{settings.pcr_bearish_max:.2f} -- call writers building resistance, not support)"
             )
         else:
-            score -= 10   # genuinely ambiguous -- between both thresholds, no clear lean either way
+            score -= mixed_pts   # genuinely ambiguous -- between both thresholds, no clear lean either way
             reasons.append(f"PCR {chain.pcr:.2f} neutral-to-mixed")
 
     wall = chain.ce_wall_strike if dir_ == CE else chain.pe_wall_strike
@@ -4089,6 +4168,11 @@ def validate_oi_liquidity(
         if _ctx["adj"]:
             score += _ctx["adj"]
         reasons.extend(_ctx["reasons"])
+
+    if flow_on:
+        _flow = pcr_flow_context(strike, dir_, chain, underlying_chg_pct, settings)
+        score += _flow["adj"]
+        reasons.extend(_flow["reasons"])
 
     return True, round(max(0.0, min(100.0, score)), 1), reasons
 
@@ -4161,7 +4245,8 @@ def _build_candidate(label: str, strike_data: dict, dir_: str, chain: OptionChai
     row = chain.strike_premiums.get(strike) or chain.strike_premiums.get(round(strike, 2))
     quote = PremiumQuote.from_chain_row(row or {}, dir_)
     premium_ok, premium, premium_quality, premium_reasons = validate_premium(quote, sig, settings)
-    oi_ok, oi_quality, oi_reasons = validate_oi_liquidity(strike, dir_, chain, settings, spot=sig.current_price)
+    oi_ok, oi_quality, oi_reasons = validate_oi_liquidity(
+        strike, dir_, chain, settings, spot=sig.current_price, underlying_chg_pct=sig.underlying_chg_pct)
 
     risk = premium if (premium_ok and premium) else None
     reward = None
@@ -4973,7 +5058,8 @@ def compute_dore_trade_plan(
     # single-stock OI/PCR isn't senior enough there to justify a floor
     # override. Local import to avoid a circular import (dore_options_
     # persistence.py already imports FROM this module).
-    if is_index_symbol(sig.symbol) and any(
+    # Off under enable_pcr_flow_context: PCR is context there, never a gate.
+    if not settings.enable_pcr_flow_context and is_index_symbol(sig.symbol) and any(
         "CONFLICTS" in str(r) for r in per_label_reasons[_primary_label]
     ):
         # Read from settings (same field the persistence layer and UI use via
@@ -5043,6 +5129,9 @@ def compute_dore_trade_plan(
         try:
             _c = strike_oi_context(primary.strike, dir_, chain, sig.current_price, settings)
             _strike_oi = {k: v for k, v in _c.items() if k != "reasons"}
+            if settings.enable_pcr_flow_context:
+                _f = pcr_flow_context(primary.strike, dir_, chain, sig.underlying_chg_pct, settings)
+                _strike_oi["pcr_flow"] = {k: v for k, v in _f.items() if k != "reasons"}
         except Exception:
             logger.warning("[DORE Options:%s] strike OI context failed (non-fatal)", sig.symbol, exc_info=True)
 
