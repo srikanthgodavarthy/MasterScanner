@@ -145,7 +145,7 @@ def test_window_that_ran_out_without_a_pullback_is_not_offered_as_fresh():
     s = sc.ScalpSettings(max_extension_atr=99.0)
     r = sc.evaluate_direction(_series(td), _series(td), _close(td), s)
     assert r["direction"] is None and "has run out" in r["blocked"]
-    assert r["since"] == r["trend_since"] and r["since"].time() <= time(9, 45)
+    assert r["since"] >= r["trend_since"] and r["since"].time() <= time(9, 45)      # no pullback: never re-armed
 
 
 def test_pullback_and_resumption_opens_a_fresh_window_with_its_own_stable_deadline():
@@ -481,3 +481,22 @@ def test_one_failing_index_does_not_affect_the_others(fake_upstox, monkeypatch):
     monkeypatch.setattr(uc, "_fetch_intraday_candles", flaky)
     out = sc.compute_index_scalps(now=now)
     assert out["BANKNIFTY"]["status"] == "NO_SIGNAL" and out["NIFTY"]["status"] == "SIGNAL"
+
+
+# ── 2026-12-28: window anchor and day change ──────────────────────
+def test_window_never_starts_before_the_first_actionable_bar():
+    td = _day(-4.0, 5)                                           # trend from the very first bar; now 09:40
+    r = sc.evaluate_direction(_series(td), _series(td), _close(td))
+    assert r["direction"] == sc.PE
+    assert r["trend_since"] <= r["since"] and r["since"].time() >= time(9, 25)      # not 09:15
+    assert r["time_stop"] == r["since"] + timedelta(minutes=60)
+    assert r["time_stop"].time() >= time(10, 25)                                    # a full window is left
+
+
+def test_day_change_is_versus_previous_session_close():
+    td = _day(-4.0, 36)
+    r = sc.evaluate_direction(_series(td), _series(td), _close(td))
+    prev = float(_history()["close"].iloc[-1])
+    assert r["prev_close"] == pytest.approx(prev)
+    assert r["day_chg_pct"] == pytest.approx(round((r["close"] / prev - 1) * 100, 2))
+    assert r["day_chg_pct"] < 0

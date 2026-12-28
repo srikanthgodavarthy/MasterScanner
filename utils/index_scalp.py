@@ -36,7 +36,8 @@ SIGNAL STATE MACHINE (explicit, so "since", "age" and "reversals" mean one thing
 
 ENTRY WINDOWS AND THE TIME STOP -- anchored, never extended by a refresh
     A running trend is offered as a fresh entry only inside an ENTRY WINDOW. A window opens on the first qualifying
-    bar of a signal (`trend_since` = `since`) and re-opens inside a continuing trend after a PULLBACK: a bar whose
+    bar of a signal that could be acted on (`since`; never earlier than the first bar closing at/after
+    earliest_entry, while `trend_since` keeps the true start of the trend) and re-opens inside a continuing trend after a PULLBACK: a bar whose
     range touches EMA9 against the trend (PE: high >= EMA9; CE: low <= EMA9) followed by a qualifying bar closing
     back beyond EMA9 in the trend direction, at least rearm_min_bars after the previous window opened. `since` is
     the start of the CURRENT window; the time stop is min(hard_exit, since + time_stop_bars x 5 min), derived from
@@ -288,7 +289,7 @@ def evaluate_direction(idx_df: pd.DataFrame, fut_df: Optional[pd.DataFrame], now
                  "time_stop": None, "trend_since": None, "reversals": 0, "streaks": 0, "atr": None,
                  "close": None, "ema9": None, "ema21": None, "vwap": None, "orb_high": None, "orb_low": None,
                  "open": None, "extension": None, "last_bar": None, "vwap_available": False,
-                 "feed_notes": [], "checks": {}}
+                 "prev_close": None, "day_chg_pct": None, "feed_notes": [], "checks": {}}
     bars = _completed(idx_df, now)
     if bars.empty:
         out["blocked"] = ("No completed intraday bars (market closed, feed empty, or Upstox calls were refused "
@@ -361,6 +362,10 @@ def evaluate_direction(idx_df: pd.DataFrame, fut_df: Optional[pd.DataFrame], now
     last = td.index[-1]
     a_last = _num(atr.at[last])
     c_last = float(td["close"].iloc[-1])
+    prior = bars[pd.DatetimeIndex(bars.index).date < today]
+    prev_close = float(prior["close"].iloc[-1]) if not prior.empty else None
+    out["prev_close"] = prev_close
+    out["day_chg_pct"] = round((c_last / prev_close - 1.0) * 100.0, 2) if prev_close else None
     lv = votes_hist[-1] or {"EMA9/21": 0, "VWAP": 0, "ORB": 0, "Open": 0, "score": 0}
     out.update(close=c_last, ema9=float(ema9.at[last]), ema21=float(ema21.at[last]), atr=a_last,
                open=open_today, score=int(lv["score"]),
@@ -401,7 +406,12 @@ def evaluate_direction(idx_df: pd.DataFrame, fut_df: Optional[pd.DataFrame], now
     seg = segs[-1]
     trend_since = td.index[seg[1]]
     window_i, pulled = seg[1], False                      # entry window anchor inside the running trend
-    for i in range(seg[1] + 1, len(td)):
+    # Nothing is offered before earliest_entry, so a trend that began in the opening minutes opens its window at
+    # the first bar whose close is at/after that time -- not at 09:15, which would burn the window unseen.
+    gate = datetime.combine(today, S.earliest_entry)
+    first_actionable = next((j for j, tt in enumerate(td.index) if tt + BAR >= gate), len(td) - 1)
+    window_i = max(window_i, first_actionable)
+    for i in range(window_i + 1, len(td)):
         ts = td.index[i]
         e9 = float(ema9.at[ts])
         if (raw == PE and float(td.at[ts, "high"]) >= e9) or (raw == CE and float(td.at[ts, "low"]) <= e9):

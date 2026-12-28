@@ -5978,100 +5978,146 @@ _FO_SCAN_REFRESH_SECS = 60  # [2026-07-25 ops fix] was 30 — matches the produc
 
 
 def _index_scalp_table_html(results: dict, as_of=None) -> str:
-    """[2026-12-22, SG request; 2026-12-23 review] Index Scalp lane table -- one row per index: a live signal or an
-    explicit 'no signal' reason. INDEX levels (rule-based, exact) are the primary levels; the premium stop /
-    targets are delta-only ESTIMATES and are shown as such (rounded, with a tilde). Entry is the observed ask.
-    R:R is shown gross and net of slippage, spread and charges. Pure: takes compute_index_scalps() output."""
-    def _money(v):
-        return f"₹{float(v):,.2f}" if v is not None else "—"
+    """[2026-12-22, SG request; 2026-12-23 review; 2026-12-28 layout] Index Scalp table, laid out like the DORE
+    Active Plans table: index price with its day change, strike + direction, distance to strike (OTM / ITM),
+    a confidence score, then premium entry / stop / targets as the headline numbers. Honesty rules from the
+    review still hold: the premium stop and targets are delta-only ESTIMATES (marked in the header and tooltip),
+    the exact rule-based INDEX levels sit under each one, entry is the observed ask, R:R is net of costs with the
+    gross figure beneath. Pure: takes compute_index_scalps() output."""
+    from datetime import datetime as _dt
 
-    def _est(v):
-        return f"≈ ₹{float(v):,.1f}" if v is not None else "—"
-
-    def _pts(v):
+    def _px(v):
         return f"{float(v):,.0f}" if v is not None else "—"
 
-    arrow = {1: ('<span style="color:#3fb950;">▲</span>'), -1: ('<span style="color:#f85149;">▼</span>'),
-             0: ('<span style="color:var(--muted);">•</span>')}
-    est_tip = html.escape("Delta-only estimate: ignores gamma and theta, so the real premium at the index level "
-                          "will differ. The index levels are the rule; use these as a rough guide.")
-    headers = [("Index", ""), ("Signal", ""),
-               ("Since", "Start of the current entry window (first qualifying 5-minute bar, or the resumption after a pullback to EMA9); the exit-by time is measured from it"),
-               ("Spot", "Last completed 5-minute close"), ("Contract", ""),
-               ("Entry (ask)", "Observed ask at the last refresh -- a real quote, not an estimate"),
-               ("Index stop / T1 / T2", "Rule-based levels from 5-minute ATR (stop 1.0x, T1 1.5x, T2 3.0x)"),
-               ("≈ Stop", est_tip), ("≈ T1", est_tip), ("≈ T2", est_tip),
-               ("R:R gross / net", "Gross uses the estimated levels with no friction; net adds slippage, half the "
-                                   "spread on the exit and percentage charges (flat brokerage only if a lot size is configured)"),
-               ("Delta", ""), ("Spread", ""), ("Exit by", "Anchored to the window start -- a refresh does not move it"),
-               ("Why / notes", "")]
+    def _money(v, nd=2):
+        return f"₹{float(v):,.{nd}f}" if v is not None else "—"
+
+    def _chg(pct):
+        if pct is None:
+            return ""
+        col = "#3fb950" if pct > 0 else "#f85149" if pct < 0 else "#8b949e"
+        return (f'<div style="font-size:11px;font-weight:400;color:{col};">'
+                f'{"+" if pct > 0 else ""}{pct:.2f}%</div>')
+
+    def _sub(txt):
+        return f'<div style="font-size:11px;font-weight:400;color:var(--muted);">{txt}</div>'
+
+    def _exp(e):
+        try:
+            return _dt.strptime(str(e), "%Y-%m-%d").strftime("%d %b")
+        except ValueError:
+            return html.escape(str(e or ""))
+
+    arrow = {1: '<span style="color:#3fb950;">▲</span>', -1: '<span style="color:#f85149;">▼</span>',
+             0: '<span style="color:var(--muted);">•</span>'}
+    vote_names = {"EMA9/21": "EMA", "VWAP": "VWAP", "ORB": "ORB", "Open": "OPEN"}
+
+    def _votes(votes):
+        return " ".join(f"{vote_names.get(k, html.escape(k))}{arrow.get(v, '')}" for k, v in (votes or {}).items())
+
+    est = html.escape("Delta-only estimate: ignores gamma and theta, so the real premium at the index level will "
+                      "differ. The small line under it is the exact rule-based index level.")
+    headers = [
+        ("Index", ""),
+        ("CMP", "Last completed 5-minute close, and the change versus the previous session's close"),
+        ("Signal", "Strike and direction of the contract to buy (nearest expiry, delta near 0.55)"),
+        ("To Strike", "Index points between the index and the strike, in the trade's direction (OTM), or how far "
+                      "the strike is already in the money (ITM)"),
+        ("Confidence", "How many of the four votes agree: EMA9/21, price vs futures VWAP, opening-range break, "
+                       "price vs today's open. A signal needs 3 of 4."),
+        ("Entry (Ask)", "Observed ask at the last refresh -- a real quote, not an estimate. Below: delta and bid/ask spread"),
+        ("≈ Stop Loss", est), ("≈ Target 1", est), ("≈ Target 2", est),
+        ("R:R (Net)", "After slippage, half the spread on the exit and percentage charges; the gross figure (no "
+                      "friction) is underneath"),
+        ("Exit By", "Anchored to the start of the entry window: a refresh never moves it"),
+    ]
     head = "".join((f'<th title="{html.escape(t)}" style="cursor:help;">{h}</th>' if t else f"<th>{h}</th>")
                    for h, t in headers)
     ncol = len(headers)
     rows = []
     for index in ("NIFTY", "BANKNIFTY", "SENSEX"):
         r = (results or {}).get(index)
+        name = f'<td style="font-weight:700;">{index}</td>'
         if not r:
-            rows.append(f'<tr class="ap-row"><td style="font-weight:700;">{index}</td>'
-                        f'<td colspan="{ncol - 1}" style="color:var(--muted);">No read this refresh</td></tr>')
+            rows.append(f'<tr class="ap-row">{name}<td colspan="{ncol - 1}" style="color:var(--muted);">'
+                        f'No read this refresh</td></tr>')
             continue
         dr = r.get("direction_read") or {}
         notes = list(dr.get("feed_notes") or [])
+        cmp_px = r.get("spot") if r.get("status") == "SIGNAL" else dr.get("close")
+        cmp_cell = (f'<td>{_px(cmp_px)}{_chg(dr.get("day_chg_pct"))}</td>' if cmp_px is not None
+                    else '<td style="color:var(--muted);">—</td>')
         if r.get("status") != "SIGNAL":
-            votes = dr.get("votes") or {}
-            vtxt = " ".join(f"{html.escape(k)}{arrow.get(v, '')}" for k, v in votes.items()) if votes else ""
-            ntxt = (" &nbsp;·&nbsp; " + html.escape(" · ".join(notes))) if notes else ""
+            vtxt = _votes(dr.get("votes"))
+            ntxt = (_sub(html.escape(" · ".join(notes)))) if notes else ""
             rows.append(
-                f'<tr class="ap-row"><td style="font-weight:700;">{index}</td>'
-                f'<td style="color:var(--muted);font-weight:700;">NO SIGNAL</td>'
-                f'<td colspan="{ncol - 2}" style="color:var(--muted);">{html.escape(str(r.get("reason") or ""))}'
+                f'<tr class="ap-row">{name}{cmp_cell}'
+                f'<td colspan="{ncol - 2}"><span style="color:var(--muted);font-weight:700;">NO SIGNAL</span>'
+                f' &nbsp; <span style="color:var(--muted);">{html.escape(str(r.get("reason") or ""))}</span>'
                 f'{(" &nbsp;·&nbsp; " + vtxt) if vtxt else ""}{ntxt}</td></tr>')
             continue
         c, lv, d = r["contract"], r["levels"], r["direction"]
         il, pr = lv["index"], lv["premium"]
         col = "#3fb950" if d == "CE" else "#f85149"
-        votes = " ".join(f"{html.escape(k)}{arrow.get(v, '')}" for k, v in (r.get("votes") or {}).items())
+        spot = float(r["spot"])
+        dist = (c["strike"] - spot) if d == "CE" else (spot - c["strike"])
+        if dist > 0:
+            to_strike = (f'<span style="color:#d29922;white-space:nowrap;">{dist:,.0f} pts ({dist / spot * 100:.1f}%)</span>'
+                         + _sub("OTM"))
+        else:
+            to_strike = (f'<span style="color:#3fb950;white-space:nowrap;">{-dist:,.0f} pts ({-dist / spot * 100:.1f}%)</span>'
+                         + _sub("ITM"))
+        n_agree = abs(int(r.get("score") or 0))
+        dot = "#3fb950" if n_agree >= 4 else "#d29922"
+        conf = (f'<span style="color:{dot};">●</span> <span style="font-weight:700;">{n_agree}/4</span>'
+                + _sub(_votes(r.get("votes"))))
+        row_notes = list(notes)
         if r.get("expiry_day"):
-            notes.insert(0, "⚠ expiry day: extreme gamma/theta")
+            row_notes.insert(0, "⚠ expiry day: extreme gamma/theta")
         if pr.get("loss_capped"):
-            notes.append("stop capped at 35% of premium")
+            row_notes.append("stop capped at 35% of premium")
         if not pr.get("delta_known"):
-            notes.append("delta estimated")
-        if not lv["costs"].get("brokerage_included"):
-            notes.append("flat brokerage not in net R:R (lot size not set)")
-        why = votes + ((" · " + html.escape(" · ".join(notes))) if notes else "")
+            row_notes.append("delta estimated")
         dte = r.get("dte")
+        dte_txt = f" ({dte}d)" if dte is not None else ""
+        sig = ('<span style="font-weight:700;">' + f"{c['strike']:g}" + '</span> '
+               + f'<span style="color:{col};font-weight:700;">{d}</span>'
+               + _sub("BUY · exp " + _exp(r.get("expiry")) + dte_txt)
+               + (_sub('<span style="color:#d29922;">' + html.escape(" · ".join(row_notes)) + "</span>") if row_notes else ""))
         spread = c.get("spread_pct")
         trend = r.get("trend_since")
         rearmed = trend is not None and r["since"] > trend
+        exit_by = ('<span style="font-weight:700;">' + f"{r['time_stop']:%H:%M}" + '</span>'
+                   + _sub(f"from {r['since']:%H:%M} · {int(r.get('age_bars') or 0)} bars"
+                          + (f" · trend {trend:%H:%M}" if rearmed else "")))
+        spread_txt = f"{spread:.1f}%" if spread is not None else "—"
+        entry_sub = _sub("Δ " + f"{pr['delta_used']:.2f}" + " · sprd " + spread_txt)
+        stop_c = _money(pr["stop_est"], 1) + _sub("idx " + _px(il["stop"]))
+        t1_c = _money(pr["t1_est"], 1) + _sub("idx " + _px(il["t1"]))
+        t2_c = _money(pr["t2_est"], 1) + _sub("idx " + _px(il["t2"]))
+        rr_c = f"{lv['rr_net']:.2f}" + _sub("gross " + f"{lv['rr_gross']:.2f}")
         rows.append(
-            "<tr class=\"ap-row\">"
-            f'<td style="font-weight:700;">{index}</td>'
-            f'<td style="font-weight:700;color:{col};white-space:nowrap;">BUY {d}</td>'
-            f'<td>{r["since"]:%H:%M}<div style="font-size:11px;color:var(--muted);">{int(r.get("age_bars") or 0)} bars old'
-            f'{(f" · trend since {trend:%H:%M}") if rearmed else ""}</div></td>'
-            f'<td>{_pts(r.get("spot"))}</td>'
-            f'<td style="white-space:nowrap;">{index} {c["strike"]:g} {d}'
-            f'<div style="font-size:11px;color:var(--muted);">exp {html.escape(str(r.get("expiry") or ""))}'
-            f'{f" ({dte}d)" if dte is not None else ""}</div></td>'
-            f'<td style="font-weight:700;">{_money(pr["entry"])}</td>'
-            f'<td style="white-space:nowrap;font-weight:700;">{_pts(il["stop"])} / {_pts(il["t1"])} / {_pts(il["t2"])}'
-            f'<div style="font-size:11px;font-weight:400;color:var(--muted);">{il["stop_pts"]:g} / {il["t1_pts"]:g} / {il["t2_pts"]:g} pts</div></td>'
-            f'<td style="color:#f85149;" title="{est_tip}">{_est(pr["stop_est"])}</td>'
-            f'<td style="color:#3fb950;" title="{est_tip}">{_est(pr["t1_est"])}</td>'
-            f'<td style="color:#3fb950;" title="{est_tip}">{_est(pr["t2_est"])}</td>'
-            f'<td>{lv["rr_gross"]:.2f} / {lv["rr_net"]:.2f}</td>'
-            f'<td>{pr["delta_used"]:.2f}</td>'
-            f'<td>{(f"{spread:.1f}%" if spread is not None else "—")}</td>'
-            f'<td>{r["time_stop"]:%H:%M}</td>'
-            f'<td style="font-size:11px;">{why}</td>'
+            f'<tr class="ap-row">{name}{cmp_cell}'
+            f'<td style="white-space:nowrap;">{sig}</td>'
+            f'<td>{to_strike}</td>'
+            f'<td style="white-space:nowrap;">{conf}</td>'
+            f'<td style="font-weight:700;">{_money(pr["entry"])}{entry_sub}</td>'
+            f'<td style="color:#f85149;font-weight:700;white-space:nowrap;" title="{est}">{stop_c}</td>'
+            f'<td style="color:#3fb950;font-weight:700;white-space:nowrap;" title="{est}">{t1_c}</td>'
+            f'<td style="color:#3fb950;font-weight:700;white-space:nowrap;" title="{est}">{t2_c}</td>'
+            f'<td style="font-weight:700;">{rr_c}</td>'
+            f'<td style="white-space:nowrap;">{exit_by}</td>'
             "</tr>")
     foot = ""
     if as_of is not None:
-        foot = (f'<div style="font-size:11px;color:var(--muted);margin-top:4px;">Updated {as_of:%H:%M:%S} IST · '
-                f'refreshes every {_FO_SCAN_REFRESH_SECS}s · completed 5-minute bars only · index levels are '
-                f'rule-based, premium levels are estimates; exit at the time stop if neither is hit. '
-                f'Not backtested -- see scripts/replay_index_scalp.py.</div>')
+        any_sig = any((x or {}).get("status") == "SIGNAL" for x in (results or {}).values())
+        lot_note = (" Net R:R excludes flat brokerage until a lot size is set in ScalpSettings." if any_sig else "")
+        foot = (f'<div style="font-size:11px;color:var(--muted);margin-top:4px;line-height:1.5;">'
+                f'<b>≈</b> premium stop / targets are delta-only estimates (no gamma or theta); the <b>idx</b> line under '
+                f'each is the exact rule: stop 1.0× / T1 1.5× / T2 3.0× of 5-minute ATR. Exit at the time stop if '
+                f'neither is hit.{lot_note}<br>'
+                f'Updated {as_of:%H:%M:%S} IST · refreshes every {_FO_SCAN_REFRESH_SECS}s · completed 5-minute bars '
+                f'only · not backtested — see scripts/replay_index_scalp.py.</div>')
     return ('<div style="overflow-x:auto;">'
             f'<table class="ap-table"><thead><tr>{head}</tr></thead><tbody>{"".join(rows)}</tbody></table></div>{foot}')
 
