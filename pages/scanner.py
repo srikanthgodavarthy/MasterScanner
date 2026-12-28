@@ -53,7 +53,7 @@ logger = logging.getLogger(__name__)
 
 import streamlit as st
 import pandas as pd
-from datetime import datetime
+from datetime import datetime, timezone
 from utils.trade_priority import trade_priority
 from utils.cv5_table import cv5_table_html
 from utils.time_utils import now_ist as _now_ist, IST as _IST, is_market_hours_ist
@@ -4714,6 +4714,30 @@ def _dore_underlying_quotes(symbols: tuple) -> dict:
     return out
 
 
+def _dore_live_zone_pcr_map(max_age_secs: int = 300) -> dict:
+    """{(symbol, direction, strike, expiry): live strike PCR} from the already-cached dore_live_state
+    snapshot. Rows older than max_age_secs are left out. Never raises."""
+    out: dict = {}
+    try:
+        from utils.scan_state import load_snapshot_payload_cached
+        snap = load_snapshot_payload_cached("dore_live_state") or {}
+        now = datetime.now(timezone.utc)
+        for r in (snap.get("payload") or {}).get("live_state") or []:
+            try:
+                v = r.get("live_zone_pcr")
+                at = datetime.fromisoformat(str(r.get("last_refresh_timestamp")).replace("Z", "+00:00"))
+                if v is None or pd.isna(v) or (now - at).total_seconds() > max_age_secs:
+                    continue
+                key = (r.get("symbol"), r.get("direction"),
+                       round(float((r.get("primary") or {}).get("strike")), 1), str(r.get("expiry")))
+                out[key] = float(v)
+            except Exception:
+                continue
+    except Exception:
+        logger.exception("[scanner] live strike PCR unavailable (non-fatal)")
+    return out
+
+
 def _dore_options_active_plans_table_html(df: pd.DataFrame) -> str:
     """[2026-08-01] DORE Options Engine — Active Plans tab. Renders every
     currently-OPEN DoreOptionsPlan (utils.dore_options_persistence.
@@ -4948,18 +4972,28 @@ def _dore_options_active_plans_table_html(df: pd.DataFrame) -> str:
             return '<span style="color:var(--muted)">—</span>'
         return f"{float(iv):.1f}%"
 
+    live_pcr = _dore_live_zone_pcr_map()
+
     def _fmt_pcr(row):
-        # [2026-12-14, SG request] STRIKE-level PCR only: put OI / call OI over the plan's strike
-        # +/- 2 strikes, frozen at mint (zone_pcr_at_mint). Plans minted before that column
-        # existed show a dash -- the chain-wide PCR is deliberately NOT substituted, so the column
-        # never mixes two different measures. No bullish/bearish colour: the 1.10 / 0.85 bars are
-        # chain-wide thresholds, and a raw PCR around an OTM call strike reads low for nearly
-        # every CE, so colouring it would imply a signal it does not carry.
-        pcr = row.get("zone_pcr_at_mint")
-        if pcr in (None, "") or pd.isna(pcr):
+        # STRIKE-level PCR only: put OI / call OI over the plan's strike +/- 2 strikes. Live value
+        # from the 60s refresh; otherwise the at-mint value, muted. The chain-wide PCR is never
+        # substituted. No bullish/bearish colour: not scored, and OTM call strikes read low.
+        try:
+            key = (row.get("symbol"), row.get("direction"), round(float(row.get("strike")), 1),
+                   str(row.get("expiry")))
+        except (TypeError, ValueError):
+            key = None
+        live = live_pcr.get(key)
+        mint = row.get("zone_pcr_at_mint")
+        mint = None if mint in (None, "") or pd.isna(mint) else float(mint)
+        if live is not None:
+            was = f"; {mint:.2f} at mint" if mint is not None else ""
+            return (f'<span style="cursor:help;" title="Put OI / call OI, strike ±2 strikes, live{was}">'
+                    f'{live:.2f}</span>')
+        if mint is None:
             return '<span style="color:var(--muted)">—</span>'
-        return (f'<span style="cursor:help;" title="Put OI / call OI summed over the strike ±2 strikes, '
-                f'frozen at mint (not scored)">{float(pcr):.2f}</span>')
+        return (f'<span style="cursor:help;color:var(--muted)" title="Put OI / call OI, strike ±2 strikes, '
+                f'at mint (no live reading)">{mint:.2f}</span>')
 
     # [2026-12-14, SG request] Live stock price, its day change, and how far the stock still has to
     # travel to reach the plan's strike. Live quotes (cached 30 s), not the at-mint snapshot.

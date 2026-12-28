@@ -253,6 +253,8 @@ def _live_quote_for_plan(plan: dict, quote: Optional[dict], spot: Optional[float
         # fetch_open_plan_option_quotes already loaded to resolve it -- no extra call. Read by
         # utils.dore_options_persistence._apply_live_greeks(); None when the chain had none.
         "live_greeks": (quote or {}).get("greeks"),
+        # Strike PCR from that same chain (no extra call); shown in the Active Plans table.
+        "live_zone_pcr": (quote or {}).get("zone_pcr"),
         "entry_trigger_status": _entry_trigger_status(current_premium, entry_zone),
         # T2 is the only exit that books profit (T1 just moves the stop to breakeven).
         "current_risk_reward": _current_risk_reward(current_premium, plan.get("stop_loss"),

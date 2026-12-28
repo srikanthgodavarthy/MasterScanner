@@ -1914,6 +1914,25 @@ def resolve_option_contract_instrument_key(symbol: str, leg: str, strike: float,
     return (leg_row or {}).get("instrument_key") or None
 
 
+def _zone_pcr_from_chain(chain: list, strike: float, spot: Optional[float]) -> Optional[float]:
+    """Put OI / call OI over `strike` +/- strike_zone_halfwidth steps of a raw chain. Same measure as
+    dore_options_engine.strike_oi_context()["zone_pcr"]. None when it cannot be computed."""
+    try:
+        from utils.dore_options_engine import DORE_OPTIONS_DEFAULTS
+        step = _derive_strike_interval(chain, spot or strike)
+        if step <= 0:
+            return None
+        reach = DORE_OPTIONS_DEFAULTS.strike_zone_halfwidth * step + 1e-6
+        pe_sum = ce_sum = 0.0
+        for r in chain:
+            if abs(float(r.get("strike_price") or 0) - float(strike)) <= reach:
+                pe_sum += float(((r.get("put_options") or {}).get("market_data") or {}).get("oi") or 0.0)
+                ce_sum += float(((r.get("call_options") or {}).get("market_data") or {}).get("oi") or 0.0)
+        return round(pe_sum / ce_sum, 2) if ce_sum > 0 else None
+    except Exception:
+        return None
+
+
 def resolve_option_contract_leg(symbol: str, leg: str, strike: float, expiry: str) -> Optional[dict]:
     """The chain's own dict for the exact contract: {"instrument_key",
     "option_greeks", "market_data", ..., "_underlying_spot"}. Same 60s-cached
@@ -1944,6 +1963,7 @@ def resolve_option_contract_leg(symbol: str, leg: str, strike: float, expiry: st
         return None
     out = dict(leg_dict)
     out["_underlying_spot"] = row.get("underlying_spot_price")
+    out["_zone_pcr"] = _zone_pcr_from_chain(chain, strike, row.get("underlying_spot_price"))
     return out
 
 
@@ -1991,11 +2011,13 @@ def fetch_open_plan_option_quotes(plan_keys: tuple) -> dict:
 
     ikey_to_plan_key = {}
     greeks_by_plan_key = {}
+    zone_pcr_by_plan_key = {}
     for symbol, leg, strike, expiry in plan_keys:
         leg_row = resolve_option_contract_leg(symbol, leg, strike, expiry)
         ikey = (leg_row or {}).get("instrument_key")
         if ikey:
             ikey_to_plan_key[ikey] = (symbol, leg, strike, expiry)
+            zone_pcr_by_plan_key[(symbol, leg, strike, expiry)] = leg_row.get("_zone_pcr")
             g = (leg_row.get("option_greeks") or {})
             # Raw feed values, untouched. They come from the 60s-cached chain,
             # so they can lag the fresh LTP below by up to a minute. Units
@@ -2035,6 +2057,7 @@ def fetch_open_plan_option_quotes(plan_keys: tuple) -> dict:
             "ltp": float(ltp),
             "prev_close": prev_close,
             "greeks": greeks_by_plan_key.get(plan_key),
+            "zone_pcr": zone_pcr_by_plan_key.get(plan_key),
         }
     return result
 
