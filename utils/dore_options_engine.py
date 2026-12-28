@@ -500,9 +500,8 @@ class DoreOptionsSettings:
     oi_wall_support_max_dist_pct: float = 3.0
     # [PCR as confirmation / positioning context] The strike-zone PCR change, call / put OI writing or
     # unwinding and the underlying's day move are read TOGETHER and outweigh the absolute PCR level
-    # (+/-15 vs +/-5 on the 0-100 OI-quality sub-score). PCR never gates a trade: the index-only
-    # conflict demotion is off while this is on. Magnitudes are PROVISIONAL, not fitted.
-    # False restores the previous behaviour exactly.
+    # (+/-15 vs +/-5 on the 0-100 OI-quality sub-score). Magnitudes are PROVISIONAL, not fitted.
+    # False restores the previous PCR score weights; it never restores a PCR gate.
     enable_pcr_flow_context: bool = True
     pcr_level_adj: float = 5.0                 # absolute chain PCR supports / conflicts
     pcr_flow_oi_adj: float = 10.0              # writing / unwinding agrees or disagrees with the trade
@@ -4046,7 +4045,9 @@ def pcr_flow_context(
 
     Price up: put OI added (put writing) or call OI cut (call unwinding) is bullish.
     Price down: call OI added (call writing) or put OI cut (put unwinding) is bearish.
-    The PCR change only adds weight when it confirms that read; it never scores on its own.
+    OI has no buyer / writer side, so these are inferences ("likely"). If the zone PCR moved by the
+    minimum AGAINST the price (the other leg's OI change dominates), the read is mixed and scores 0.
+    The PCR change only adds weight when it confirms; it never scores on its own.
     Only strikes with both previous-session OI values are summed. No data -> adj 0."""
     out = {"pcr": None, "pcr_prev": None, "pcr_chg_pct": None, "ce_oi_chg_pct": None,
            "pe_oi_chg_pct": None, "price_chg_pct": price_chg_pct, "adj": 0.0, "reasons": []}
@@ -4085,6 +4086,10 @@ def pcr_flow_context(
             flows.append("put unwinding")
     if not flows:
         return out
+    if pcr_chg * bias <= -settings.pcr_flow_min_pcr_chg_pct:
+        out["reasons"] = [f"Positioning mixed: likely {' + '.join(flows)}, but the other leg's OI moved more "
+                          f"(zone PCR {pcr_prev:.2f} to {pcr:.2f})"]
+        return out
     adj = settings.pcr_flow_oi_adj
     confirmed = pcr_chg * bias >= settings.pcr_flow_min_pcr_chg_pct
     if confirmed:
@@ -4092,7 +4097,7 @@ def pcr_flow_context(
     agrees = bias == (1 if dir_ == CE else -1)
     out["adj"] = adj if agrees else -adj
     out["reasons"] = [
-        f"Positioning {'confirms' if agrees else 'is against'} {dir_}: {' + '.join(flows)}, "
+        f"Positioning {'confirms' if agrees else 'is against'} {dir_}: likely {' + '.join(flows)}, "
         f"price {price_chg_pct:+.1f}%, zone PCR {pcr_prev:.2f} to {pcr:.2f}"
         f"{'' if confirmed else ' (PCR change not confirming)'}"]
     return out
@@ -5030,41 +5035,8 @@ def compute_dore_trade_plan(
                                  stocks=sig.sector_stocks, min_stocks=settings.sector_strength_min_stocks)
         score = round(max(0.0, min(100.0, score + sector_adj)), 1)
 
-    # [PCR conflict -> forced demotion, indices only, 2026-09-16, SG
-    # request] Reviewed SMC vs. PCR as candidates for "senior" signal:
-    # SMC stays senior for DIRECTION (a structural read of the actual
-    # price object driving P&L, built to produce a clean binary call;
-    # PCR is an aggregate positioning ratio, not a directional-timing
-    # signal, and is easily distorted by hedging/rollover flows
-    # unrelated to directional view). But the existing weight profile
-    # already treats OI-quality (which houses PCR) as senior to
-    # conviction/momentum for INDICES specifically -- index_w_oi_
-    # quality=28 vs index_w_conviction=12, the reverse of the stock
-    # weights (w_conviction=30 vs w_oi_quality=15) -- because index
-    # options are dominated by large-lot institutional OI flow in a
-    # way single-stock OI generally isn't. So a PCR that actively
-    # clears the OPPOSITE direction's own threshold (the "CONFLICTS"
-    # reason from validate_oi_liquidity's fix earlier this session)
-    # gets real teeth ONLY on indices: forced demotion below
-    # MIN_CONFIDENCE_TO_TRACK_INDEX, guaranteed, regardless of how
-    # strong Conviction/EMA momentum score elsewhere -- a soft blended
-    # penalty could otherwise be diluted away by exactly those other
-    # factors. Deliberately a demotion (candidate still computed,
-    # still returned, just never clears the Confidence-floor/tracking
-    # bar), not a hard_reject() -- this is a thesis disagreement
-    # between two signals, not a liquidity/data-quality problem, and
-    # hard_reject() in this codebase is reserved for the latter. Stocks
-    # keep only the softer blended -20/-10 split from that same fix --
-    # single-stock OI/PCR isn't senior enough there to justify a floor
-    # override. Local import to avoid a circular import (dore_options_
-    # persistence.py already imports FROM this module).
-    # Off under enable_pcr_flow_context: PCR is context there, never a gate.
-    if not settings.enable_pcr_flow_context and is_index_symbol(sig.symbol) and any(
-        "CONFLICTS" in str(r) for r in per_label_reasons[_primary_label]
-    ):
-        # Read from settings (same field the persistence layer and UI use via
-        # track_floor()), so the demotion can never drift from the floor.
-        score = min(score, settings.min_confidence_to_track_index - 1.0)
+    # PCR never gates a trade. It only nudges the OI-quality sub-score in validate_oi_liquidity();
+    # the former index-only "PCR CONFLICTS" demotion below the tracking floor was removed.
 
     primary = candidates[_primary_label]
     entry_low = entry_high = None

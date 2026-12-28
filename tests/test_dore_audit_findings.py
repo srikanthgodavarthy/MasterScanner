@@ -110,10 +110,9 @@ def test_module_aliases_follow_settings():
     assert per.MIN_CONFIDENCE_TO_TRACK_INDEX == D.min_confidence_to_track_index
 
 
-def test_index_conflict_demotion_reads_the_setting_not_a_literal():
+def test_there_is_no_index_pcr_conflict_demotion():
     body = _src("utils/dore_options_engine.py")
-    assert "49.0" not in body
-    assert "settings.min_confidence_to_track_index - 1.0" in body
+    assert "settings.min_confidence_to_track_index - 1.0" not in body
 
 
 def test_ui_floor_uses_track_floor():
