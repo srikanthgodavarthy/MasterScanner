@@ -6090,8 +6090,10 @@ def _index_scalp_table_html(results: dict, as_of=None) -> str:
         if pr.get("loss_capped"):
             row_notes.append("stop capped at 35% of premium")
         gap = il.get("fvg")
-        if gap:
-            row_notes.append(f"targets capped at FVG {gap['low']:,.0f}–{gap['high']:,.0f}")
+        adjusted = [n for n, k in (("T1", "t1_fvg_adjusted"), ("T2", "t2_fvg_adjusted")) if il.get(k)]
+        if gap and (adjusted or il.get("t2") is None):
+            what = f"FVG-adjusted underlying {'/'.join(adjusted)}" if adjusted else "opposing FVG"
+            row_notes.append(f"{what}: {gap['low']:,.0f}–{gap['high']:,.0f}")
         dte = r.get("dte")
         dte_txt = f" ({dte}d)" if dte is not None else ""
         sig = ('<span style="font-weight:700;">' + f"{c['strike']:g}" + '</span> '
@@ -6110,7 +6112,10 @@ def _index_scalp_table_html(results: dict, as_of=None) -> str:
                      + _sub("Δ " + f"{pr['delta_used']:.2f}" + " · sprd " + spread_txt))
 
         def _est(key, level):
-            return "≈ " + _money(pr[key], 1) + _sub("INDEX " + _px(il[level]))
+            if il[level] is None:
+                return _sub(html.escape(il.get("t2_status") or "T2 unavailable"))
+            tag = " · FVG-adjusted" if il.get(f"{level}_fvg_adjusted") else ""
+            return "≈ " + _money(pr[key], 1) + _sub("INDEX " + _px(il[level]) + tag)
         stop_c, t1_c, t2_c = _est("stop_est", "stop"), _est("t1_est", "t1"), _est("t2_est", "t2")
         pnl = r.get("pnl")
         if pnl is None:
@@ -6138,7 +6143,7 @@ def _index_scalp_table_html(results: dict, as_of=None) -> str:
         lot_note = (" Net R:R excludes flat brokerage until a lot size is set in ScalpSettings." if any_sig else "")
         foot = (f'<div style="font-size:11px;color:var(--muted);margin-top:4px;line-height:1.5;">'
                 f'<b>≈</b> premium stop / targets are delta-only estimates (no gamma or theta); the <b>INDEX</b> line '
-                f'under each is the exact rule: stop 1.0× / T1 1.5× / T2 3.0× of 5-minute ATR, targets capped at an unfilled opposing FVG. Entry and levels are '
+                f'under each is the exact rule: stop 1.0× / T1 1.5× / T2 3.0× of 5-minute ATR, targets adjusted short of an unfilled opposing FVG. Entry and levels are '
                 f'locked when first seen. Exit at the time stop if neither is hit.'
                 f'{lot_note}<br>'
                 f'Updated {as_of:%H:%M:%S} IST · refreshes every {_FO_SCAN_REFRESH_SECS}s · CMP and signals: '
@@ -6169,13 +6174,18 @@ def _index_scalp_plans_html(plans: list, closed: bool) -> str:
                  f"{p['seen_at']:%d %b %H:%M}", m(entry), m(px), pnl]
         if closed:
             r = p.get("result_r")
-            reason = p["closed_reason"] + (" (T1 hit)" if p.get("t1_hit_at") and p["closed_reason"] != "T2" else "")
+            reason = p["closed_reason"] + (" (T1 hit)" if p.get("t1_hit_at")
+                                           and p["closed_reason"] not in ("T1", "T2") else "")
             cells += [f"{p['closed_at']:%H:%M}", html.escape(reason), f"{r:+.2f}R" if r is not None else "—"]
         else:
             for key, level in (("stop_est", "stop"), ("t1_est", "t1"), ("t2_est", "t2")):
                 hit = " ✓" if level == "t1" and p.get("t1_hit_at") else ""
+                if il[level] is None:
+                    cells.append(html.escape(il.get("t2_status") or "T2 unavailable"))
+                    continue
+                tag = " · FVG-adjusted" if il.get(f"{level}_fvg_adjusted") else ""
                 cells.append(f'≈ {m(pr[key])}<div style="font-size:11px;color:var(--muted);">'
-                             f'INDEX {il[level]:,.0f}{hit}</div>')
+                             f'INDEX {il[level]:,.0f}{tag}{hit}</div>')
             cells.append(f"{p['time_stop']:%H:%M}")
         rows.append('<tr class="ap-row">' + "".join(f"<td>{c}</td>" for c in cells) + "</tr>")
     head = "".join(f"<th>{h}</th>" for h in heads)
@@ -6196,7 +6206,7 @@ def _index_scalp_history():
         if open_plans:
             st.markdown("**Open Scalp Trades**")
             st.markdown(_index_scalp_plans_html(open_plans, closed=False), unsafe_allow_html=True)
-        with st.expander("🗂️ Recently Closed Scalp Trades — SL · T2 · Time", expanded=False):
+        with st.expander("🗂️ Recently Closed Scalp Trades — SL · T1 · T2 · Time", expanded=False):
             st.markdown(_index_scalp_plans_html(store.load_closed(30), closed=True), unsafe_allow_html=True)
     except Exception:
         logger.exception("[scanner] Index Scalp history failed (non-fatal)")

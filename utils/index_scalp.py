@@ -49,8 +49,11 @@ LEVELS
     * INDEX levels (stop 1.0x, T1 1.5x, T2 3.0x of 5m ATR, from the last completed close) are the rule.
     * PREMIUM stop / T1 / T2 are delta-only ESTIMATES (they ignore gamma and theta), rounded to ~Rs0.5 and
       labelled as estimates. Entry is the observed ask.
-    * An unfilled opposing 5m fair value gap caps T1 / T2 at its near edge BEFORE the R:R gates, so a trade
-      without room is rejected. It does not change the four votes.
+    * An unfilled opposing 5m fair value gap adjusts the underlying targets BEFORE the R:R gates (see
+      apply_fvg_target_cap(), shared with replay). Usable room = distance to the near edge minus a buffer:
+      T1 is kept, capped, or (below t1_min_atr) the setup is rejected; T2 is kept, capped, or (below
+      t2_min_atr, or when T1 itself had to be capped) unavailable -- never a copy of T1. It does not change
+      the four votes.
     * R:R is reported GROSS (estimated levels, no friction) and NET (entry at ask + slippage, exits after half
       the spread and slippage, percentage charges and, when the lot size is configured, flat brokerage). A
       signal needs both gross >= min_rr and net >= min_net_rr, computed with the chain's own delta; a contract
@@ -79,6 +82,8 @@ logger = logging.getLogger(__name__)
 
 CE, PE = "CE", "PE"
 BAR = timedelta(minutes=5)
+WARMUP_CALENDAR_DAYS = 12       # history fetched before today; also bounds how far back an FVG is looked for
+T2_UNAVAILABLE = "T2 unavailable — opposing FVG"
 
 
 @dataclass(frozen=True)
@@ -112,6 +117,11 @@ class ScalpSettings:
     # -- fair value gaps: an unfilled opposing 5m FVG caps the targets
     fvg_filter: bool = True
     fvg_min_gap_atr: float = 0.10      # smaller gaps are noise
+    # EXPERIMENTAL: buffer and minimums are unvalidated until the FVG on/off replay supports them
+    fvg_buffer_atr: float = 0.10       # target stops short of the near edge by this much ATR ...
+    fvg_buffer_gap_frac: float = 0.0   # ... plus this fraction of the original gap width 
+    t1_min_atr: float = 1.2            # smallest FVG-capped T1 worth taking; below it the setup is rejected
+    t2_min_atr: float = 2.0            # smallest FVG-capped T2 worth showing; must stay above t1_atr
     # -- contract
     target_delta: float = 0.55
     delta_min: float = 0.40
@@ -140,6 +150,26 @@ class ScalpSettings:
     sebi_pct: float = 0.0001
     stamp_buy_pct: float = 0.003
     gst_pct: float = 18.0
+
+    def __post_init__(self):
+        """Reject FVG settings that would make the target tiers meaningless."""
+        names = ("fvg_min_gap_atr", "fvg_buffer_atr", "fvg_buffer_gap_frac", "stop_atr", "t1_atr", "t2_atr",
+                 "t1_min_atr", "t2_min_atr")
+        bad = [n for n in names if not (isinstance(getattr(self, n), (int, float))
+                                        and math.isfinite(getattr(self, n)) and getattr(self, n) >= 0)]
+        if bad:
+            raise ValueError(f"ScalpSettings: {', '.join(bad)} must be finite and not negative")
+        eps = 1e-9
+        rules = (
+            (self.stop_atr > 0, "stop_atr must be above 0"),
+            (self.fvg_buffer_atr < self.t1_atr, "fvg_buffer_atr must be below t1_atr"),
+            (self.fvg_buffer_gap_frac <= 1, "fvg_buffer_gap_frac must be between 0 and 1"),
+            (0 < self.t1_min_atr <= self.t1_atr + eps, "t1_min_atr must be above 0 and at most t1_atr"),
+            (self.t1_atr < self.t2_min_atr <= self.t2_atr + eps, "t2_min_atr must be above t1_atr, at most t2_atr"),
+        )
+        for ok, message in rules:
+            if not ok:
+                raise ValueError(f"ScalpSettings: {message}")
 
 
 DEFAULT_SETTINGS = ScalpSettings()
@@ -248,12 +278,24 @@ def track_state(dirs: list, exit_bars: int, reverse_bars: int) -> tuple:
 
 
 def opposing_fvg(bars: pd.DataFrame, direction: str, price: float, atr: float,
-                 S: ScalpSettings) -> Optional[dict]:
+                 S: ScalpSettings, now: datetime) -> Optional[dict]:
     """Nearest UNFILLED fair value gap standing in the trade's way, from completed bars: a bearish gap above a CE,
     a bullish gap below a PE. Same 3-candle definition as utils.smc_engine.detect_fvg; all three candles must be
     in one session (an overnight gap is not an FVG). Later wicks shrink a gap, and crossing its far edge fills it.
-    Returns {"low", "high", "pts", "formed"}; pts is the distance to the near edge (0 = price is inside)."""
+
+    Point in time: only bars completed by `now` are read, whatever the caller passes, and only as far back as the
+    live warm-up reaches, so a long replay frame cannot see gaps the live lane never had.
+
+    Returns {"low", "high"} (remaining zone), "pts" (distance to the near edge, 0 = price is inside) and the
+    metadata "formed" (start of the third candle), "age_bars", "age_sessions", "gap_width", "remaining_width",
+    "fill_pct" (0-100), "distance_atr". Age is reported, never used to reject a gap."""
     from utils.smc_engine import detect_fvg
+    bars = _completed(bars, now)
+    if not bars.empty:
+        oldest = now.date() - timedelta(days=WARMUP_CALENDAR_DAYS + 1)
+        bars = bars[pd.DatetimeIndex(bars.index).date >= oldest]
+    if len(bars) < 3:
+        return None
     bull, bear, top, bottom = detect_fvg(bars["high"], bars["low"])
     flags = bear if direction == CE else bull
     days = pd.DatetimeIndex(bars.index).date
@@ -265,6 +307,7 @@ def opposing_fvg(bars: pd.DataFrame, direction: str, price: float, atr: float,
         if hi - lo < S.fvg_min_gap_atr * atr:
             continue
         later = bars.iloc[i + 1:]
+        width = hi - lo
         if direction == CE:
             if not later.empty:
                 lo = max(lo, float(later["high"].max()))
@@ -278,8 +321,58 @@ def opposing_fvg(bars: pd.DataFrame, direction: str, price: float, atr: float,
                 continue
             pts = max(price - hi, 0.0)
         if best is None or pts < best["pts"]:
-            best = {"low": lo, "high": hi, "pts": pts, "formed": bars.index[i]}
+            best = {"low": lo, "high": hi, "pts": pts, "formed": bars.index[i],
+                    "age_bars": len(bars) - 1 - i,
+                    "age_sessions": len({d for d in days[i + 1:] if d > days[i]}),
+                    "gap_width": width, "remaining_width": hi - lo,
+                    "fill_pct": round((1.0 - (hi - lo) / width) * 100.0, 1),
+                    "distance_atr": round(pts / atr, 2) if atr and atr > 0 else None}
     return best
+
+
+def apply_fvg_target_cap(direction: str, ref: float, atr: float, fvg: Optional[dict],
+                         S: ScalpSettings = DEFAULT_SETTINGS) -> tuple:
+    """(underlying levels | None, reason). Pure; the ONE place live and replay get stop / T1 / T2 from. `ref` is
+    the decision bar's close. No option inputs: premium and net R:R are judged separately by build_levels().
+
+    Usable room = fvg["pts"] - buffer. T1 = min(t1_atr, room), rejected below t1_min_atr. T2 = min(t2_atr, room),
+    unavailable (None) when the room is below t2_min_atr or T1 had to be capped. With t1_atr 1.5 / t2_min 2.0:
+    T2 is never equal to T1."""
+    sign = 1.0 if direction == CE else -1.0
+    stop_pts, t1_pts, t2_pts = S.stop_atr * atr, S.t1_atr * atr, S.t2_atr * atr
+    t1_adj = t2_adj = False
+    buffer_pts = 0.0
+    if fvg is not None:
+        zone = f"{fvg['low']:,.0f}-{fvg['high']:,.0f}"
+        if fvg["pts"] <= 0:
+            return None, f"Price is inside an unfilled opposing FVG ({zone})"
+        buffer_pts = (S.fvg_buffer_atr * atr
+                      + S.fvg_buffer_gap_frac * fvg.get("gap_width", fvg["high"] - fvg["low"]))
+        room = fvg["pts"] - buffer_pts
+        eps = 1e-9
+        # a capped T1 must also meet min_rr on the underlying: replay has no premium gross-R:R gate to catch it
+        t1_floor = max(S.t1_min_atr, S.min_rr * S.stop_atr) * atr
+        if room < t2_pts - eps:
+            if room < t1_pts - eps:
+                if room < t1_floor - eps:
+                    return None, (f"Not enough room to the opposing FVG ({zone}): {max(room, 0.0):.0f} pts after the "
+                                  f"buffer, T1 needs {t1_floor:.0f}")
+                t1_pts, t1_adj = room, True
+            if t1_adj or room < S.t2_min_atr * atr - eps or room <= t1_pts + eps:
+                t2_pts = None
+            else:
+                t2_pts, t2_adj = room, True
+    has_t2 = t2_pts is not None
+    return {
+        "ref": round(ref, 2), "stop": round(ref - sign * stop_pts, 2), "t1": round(ref + sign * t1_pts, 2),
+        "t2": round(ref + sign * t2_pts, 2) if has_t2 else None,
+        "stop_pts": round(stop_pts, 1), "t1_pts": round(t1_pts, 1),
+        "t2_pts": round(t2_pts, 1) if has_t2 else None,
+        "stop_dist": stop_pts, "t1_dist": t1_pts, "t2_dist": t2_pts,     # unrounded; *_pts are for display
+        "t1_fvg_adjusted": t1_adj, "t2_fvg_adjusted": t2_adj,
+        "t2_status": None if has_t2 else T2_UNAVAILABLE,
+        "fvg_buffer_pts": round(buffer_pts, 2), "fvg": dict(fvg) if fvg is not None else None,
+    }, ""
 
 
 # ══════════════════════════════════════════════════════════════════
@@ -496,7 +589,7 @@ def evaluate_direction(idx_df: pd.DataFrame, fut_df: Optional[pd.DataFrame], now
                           f"waiting for a pullback to EMA9 and a resumption for a fresh entry")
         return out
     if S.fvg_filter:
-        out["fvg"] = opposing_fvg(bars, raw, c_last, a_last, S)
+        out["fvg"] = opposing_fvg(bars, raw, c_last, a_last, S, now)
     out["direction"] = raw
     return out
 
@@ -609,32 +702,20 @@ def build_levels(direction: str, spot: float, atr: float, contract: dict,
     """(levels | None, reason). levels = {"index": exact rule levels, "premium": observed quote + delta-only
     ESTIMATES, "rr_gross", "rr_net", "costs"}. See the module docstring."""
     S = settings
-    sign = 1.0 if direction == CE else -1.0
-    stop_pts, t1_pts, t2_pts = S.stop_atr * atr, S.t1_atr * atr, S.t2_atr * atr
-    fvg_capped = False
-    if fvg is not None:
-        room = fvg["pts"]
-        zone = f"{fvg['low']:,.0f}-{fvg['high']:,.0f}"
-        if room <= 0:
-            return None, f"Price is inside an unfilled opposing FVG ({zone})"
-        if room < t2_pts:
-            fvg_capped = True
-            t1_pts = min(t1_pts, room)
-            t2_pts = max(t1_pts, room)
-    blocked_by = f" -- only {fvg['pts']:.0f} pts of room to the opposing FVG ({zone})" if fvg_capped else ""
-    idx_levels = {
-        "ref": round(spot, 2), "stop": round(spot - sign * stop_pts, 2), "t1": round(spot + sign * t1_pts, 2),
-        "t2": round(spot + sign * t2_pts, 2), "stop_pts": round(stop_pts, 1), "t1_pts": round(t1_pts, 1),
-        "t2_pts": round(t2_pts, 1),
-        "fvg": dict(fvg) if fvg_capped else None,
-    }
+    idx_levels, why = apply_fvg_target_cap(direction, spot, atr, fvg, S)
+    if idx_levels is None:
+        return None, why
+    stop_pts, t1_pts, t2_pts = (idx_levels[k] for k in ("stop_dist", "t1_dist", "t2_dist"))
+    blocked_by = (f" -- T1 capped by the opposing FVG ({fvg['low']:,.0f}-{fvg['high']:,.0f})"
+                  if idx_levels["t1_fvg_adjusted"] else "")
     ask, bid, ltp = contract.get("ask"), contract.get("bid"), contract["ltp"]
     entry = ask or ltp
     d = _num(contract.get("delta")) if contract.get("delta_known") else None
     if d is None or d <= 0:
         return None, "No delta from the option chain -- net R:R cannot be verified, so no trade qualifies"
     sl_raw = max(entry - d * stop_pts, entry * (1.0 - S.max_loss_pct))
-    t1_raw, t2_raw = entry + d * t1_pts, entry + d * t2_pts
+    t1_raw = entry + d * t1_pts
+    t2_raw = None if t2_pts is None else entry + d * t2_pts
     risk, reward = entry - sl_raw, t1_raw - entry
     if risk <= 0 or sl_raw <= 0:
         return None, "Stop could not be placed below the entry premium"
@@ -659,7 +740,7 @@ def build_levels(direction: str, spot: float, atr: float, contract: dict,
         "index": idx_levels,
         "premium": {
             "entry": round(round(entry / 0.05) * 0.05, 2), "bid": bid, "ltp": ltp,
-            "stop_est": _round_to(sl_raw, step), "t1_est": _round_to(t1_raw, step), "t2_est": _round_to(t2_raw, step),
+            "stop_est": _round_to(sl_raw, step), "t1_est": _round_to(t1_raw, step), "t2_est": None if t2_raw is None else _round_to(t2_raw, step),
             "method": "delta-only (ignores gamma and theta)", "delta_used": d,
             "delta_known": True,
             "loss_capped": (entry - d * stop_pts) < entry * (1.0 - S.max_loss_pct),
@@ -754,7 +835,7 @@ def _warmup_bars_impl(instrument_key: str) -> pd.DataFrame:
     from utils import upstox_client as uc
     from utils.nse_calendar import ist_today
     to_date = ist_today() - timedelta(days=1)
-    from_date = to_date - timedelta(days=12)
+    from_date = to_date - timedelta(days=WARMUP_CALENDAR_DAYS)
     return uc._fetch_candles(instrument_key, from_date, to_date, unit="minutes", interval="5", keep_time=True)
 
 
@@ -839,10 +920,11 @@ def compute_index_scalps(now: Optional[datetime] = None,
         if r["status"] == "SIGNAL":
             c, lv = r["contract"], r["levels"]
             logger.info("[index_scalp] %s %s window since %s (trend %s, age %s bars) score=%+d %g @%.2f ask | index "
-                        "SL %.1f T1 %.1f T2 %.1f | R:R gross %.2f net %.2f | exit by %s | exp %s",
+                        "SL %.1f T1 %.1f T2 %s | FVG %s | R:R gross %.2f net %.2f | exit by %s | exp %s",
                         index, r["direction"], f"{r['since']:%H:%M}", f"{r['trend_since']:%H:%M}", r["age_bars"],
                         r["score"], c["strike"], lv["premium"]["entry"], lv["index"]["stop"], lv["index"]["t1"],
-                        lv["index"]["t2"], lv["rr_gross"], lv["rr_net"], f"{r['time_stop']:%H:%M}", r.get("expiry"))
+                        lv["index"]["t2"] if lv["index"]["t2"] is not None else lv["index"].get("t2_status"),
+                        lv["index"].get("fvg"), lv["rr_gross"], lv["rr_net"], f"{r['time_stop']:%H:%M}", r.get("expiry"))
         else:
             logger.info("[index_scalp] %s no signal: %s", index, r["reason"])
         for n in (r.get("direction_read") or {}).get("feed_notes", []):

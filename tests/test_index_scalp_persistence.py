@@ -1,8 +1,9 @@
 """Index Scalp trade persistence."""
 import copy
-from datetime import timedelta
+from datetime import datetime, timedelta
 
 import pandas as pd
+import pytest
 
 import pages.scanner as scanner
 from test_index_scalp import BAR, _chain_for, _day, _loader, _series
@@ -83,3 +84,25 @@ def test_t1_is_a_milestone_t2_and_time_close():
     late = ps.advance(plan, None, plan["time_stop"] + timedelta(days=1))
     assert late["closed_reason"] == "TIME" and late["result_r"] is None
     assert "≈" in scanner._index_scalp_plans_html([plan], closed=False)
+
+
+@pytest.mark.parametrize("direction,sign", [("CE", 1), ("PE", -1)])
+@pytest.mark.parametrize("t2", [130.0, None])
+def test_prices_from_before_entry_cannot_trigger_a_plan(direction, sign, t2):
+    """Seen at 10:02: the 10:00 bar's high / low may predate entry, so only its close counts."""
+    px = lambda v: None if v is None else 100.0 + sign * (v - 100.0)
+    plan = {"seen_at": datetime(2026, 12, 22, 10, 2), "time_stop": datetime(2026, 12, 22, 11, 0),
+            "direction": direction, "t1_hit_at": None,
+            "levels": {"index": {"ref": 100.0, "stop": px(90.0), "stop_pts": 10.0, "t1": px(115.0), "t2": px(t2)}}}
+    t0, later = datetime(2026, 12, 22, 10, 0), datetime(2026, 12, 22, 10, 5)
+
+    def bar(ts, close):                                # range spans stop, T1 and T2
+        return pd.DataFrame({"high": [150.0], "low": [50.0], "close": [close]}, index=[ts])
+    assert ps.advance(plan, bar(t0, 100.0), later) == {"t1_hit_at": None}
+    stopped = ps.advance(plan, bar(t0, px(85.0)), later)
+    assert (stopped["closed_reason"], stopped["result_r"]) == ("SL", -1.5)
+    hit = ps.advance(plan, bar(t0, px(116.0)), later)
+    assert hit["t1_hit_at"] == later and hit.get("closed_reason") == (None if t2 else "T1")
+    full = ps.advance(plan, bar(later, 100.0), later + BAR)          # a bar wholly after entry: full range
+    assert full["closed_reason"] == "SL" and full["result_r"] == -1.0
+

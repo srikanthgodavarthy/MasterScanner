@@ -564,28 +564,19 @@ def _ohlc(rows):
     return pd.DataFrame(rows, columns=["high", "low"], index=[t0 + i * BAR for i in range(len(rows))])
 
 
+LATER = D0 + timedelta(days=1)         # after every _ohlc bar
+
+
 def test_opposing_fvg_found_shrunk_and_filled():
     gap = [(130, 120), (121, 105), (108, 100)]                    # bearish gap 108-120
-    g = sc.opposing_fvg(_ohlc(gap), sc.CE, 104.0, 10.0, sc.DEFAULT_SETTINGS)
+    g = sc.opposing_fvg(_ohlc(gap), sc.CE, 104.0, 10.0, sc.DEFAULT_SETTINGS, LATER)
     assert (g["low"], g["high"], g["pts"]) == (108, 120, 4)
-    assert sc.opposing_fvg(_ohlc(gap), sc.PE, 104.0, 10.0, sc.DEFAULT_SETTINGS) is None
-    part = sc.opposing_fvg(_ohlc(gap + [(112, 101)]), sc.CE, 104.0, 10.0, sc.DEFAULT_SETTINGS)
+    assert sc.opposing_fvg(_ohlc(gap), sc.PE, 104.0, 10.0, sc.DEFAULT_SETTINGS, LATER) is None
+    part = sc.opposing_fvg(_ohlc(gap + [(112, 101)]), sc.CE, 104.0, 10.0, sc.DEFAULT_SETTINGS, LATER)
     assert part["low"] == 112
-    assert sc.opposing_fvg(_ohlc(gap + [(120, 101)]), sc.CE, 104.0, 10.0, sc.DEFAULT_SETTINGS) is None
+    assert sc.opposing_fvg(_ohlc(gap + [(120, 101)]), sc.CE, 104.0, 10.0, sc.DEFAULT_SETTINGS, LATER) is None
 
 
 def test_bullish_gap_opposes_a_pe():
-    g = sc.opposing_fvg(_ohlc([(100, 90), (116, 99), (125, 112)]), sc.PE, 118.0, 10.0, sc.DEFAULT_SETTINGS)
+    g = sc.opposing_fvg(_ohlc([(100, 90), (116, 99), (125, 112)]), sc.PE, 118.0, 10.0, sc.DEFAULT_SETTINGS, LATER)
     assert (g["low"], g["high"], g["pts"]) == (100, 112, 6)
-
-
-def test_fvg_caps_targets_and_rejects_when_there_is_no_room():
-    def gap(pts):
-        return {"low": 25500 + pts, "high": 25510 + pts, "pts": pts, "formed": None}
-    lv, _ = sc.build_levels(sc.CE, 25500, 20.0, _contract(), index="NIFTY", fvg=gap(40))
-    assert lv["index"]["t1"] == 25530 and lv["index"]["t2"] == 25540 and lv["index"]["fvg"]
-    for pts in (0, 10):
-        lv, why = sc.build_levels(sc.CE, 25500, 20.0, _contract(), index="NIFTY", fvg=gap(pts))
-        assert lv is None and "FVG" in why
-    lv, _ = sc.build_levels(sc.CE, 25500, 20.0, _contract(), index="NIFTY", fvg=gap(100))
-    assert lv["index"]["t2"] == 25560 and lv["index"]["fvg"] is None

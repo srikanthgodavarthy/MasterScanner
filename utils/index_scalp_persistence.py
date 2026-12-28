@@ -3,8 +3,11 @@
 * The first sighting of an entry window locks strike, entry ask and levels (one row per index / direction /
   window / expiry). One OPEN plan per index and direction.
 * Exits follow the INDEX levels on completed 5-minute bars: stop, T2 or the time stop close a plan; T1 is a
-  sticky milestone, not an exit (as in DORE). A bar touching stop and target counts as the stop. The bar forming
-  when the plan was first seen is included, which can count up to 5 minutes of movement before entry.
+  sticky milestone, not an exit (as in DORE) -- except when the plan has no T2 (opposing FVG), where T1 closes it.
+  A bar touching stop and target counts as the stop.
+* Nothing observed before the plan was first seen can trigger it. The bar already forming at that moment counts
+  only by its CLOSE (its high / low may predate entry), so a touch-and-reverse inside the rest of that bar is
+  missed. A stop found that way is scored at the close.
 * Premiums are bids observed by the app, not fills. An exit found more than 10 minutes late has no exit bid.
 * Table: INDEX_SCALP_SCHEMA_SQL (run once on Neon). Without it the lane still works, without persistence.
 """
@@ -102,8 +105,10 @@ def bid_for(chain_rows: list, strike: float, direction: str) -> Optional[float]:
 
 def advance(plan: dict, bars: pd.DataFrame, now: datetime) -> dict:
     """Changes to an OPEN plan given the index bars completed by `now`. Recomputed from the entry each time, so a
-    missed refresh or a restart cannot skip a stop or target."""
-    start = pd.Timestamp(plan["seen_at"]).floor("5min")
+    missed refresh or a restart cannot skip a stop or target (the first, partly pre-entry bar is read by its
+    close only)."""
+    seen = pd.Timestamp(plan["seen_at"])
+    start = seen.floor("5min")
     deadline = pd.Timestamp(plan["time_stop"])
     lv = plan["levels"]["index"]
     ce = plan["direction"] == "CE"
@@ -114,19 +119,26 @@ def advance(plan: dict, bars: pd.DataFrame, now: datetime) -> dict:
 
     def closed(reason, index_px, at):
         r = None
-        if index_px is not None and lv.get("stop_pts"):
-            r = round((index_px - lv["ref"]) * (1 if ce else -1) / lv["stop_pts"], 2)
+        risk = lv.get("stop_dist") or lv.get("stop_pts")          # older plans have only the rounded figure
+        if index_px is not None and risk:
+            r = round((index_px - lv["ref"]) * (1 if ce else -1) / risk, 2)
         return {"status": "CLOSED", "closed_reason": reason, "closed_at": pd.Timestamp(at).to_pydatetime(),
                 "t1_hit_at": t1, "result_r": r}
 
     t1 = plan.get("t1_hit_at")
     for ts, b in sel.iterrows():
         hi, lo, end = float(b["high"]), float(b["low"]), (ts + _BAR).to_pydatetime()
+        partial = ts < seen                                 # opened before entry: only the close is after it
+        if partial:
+            hi = lo = float(b["close"])
         if (lo <= lv["stop"]) if ce else (hi >= lv["stop"]):
-            return closed("SL", lv["stop"], end)
+            return closed("SL", lo if partial else lv["stop"], end)
         if t1 is None and ((hi >= lv["t1"]) if ce else (lo <= lv["t1"])):
             t1 = end
-        if (hi >= lv["t2"]) if ce else (lo <= lv["t2"]):
+        if lv.get("t2") is None:
+            if t1 is not None:
+                return closed("T1", lv["t1"], end)
+        elif (hi >= lv["t2"]) if ce else (lo <= lv["t2"]):
             return closed("T2", lv["t2"], end)
     if now >= deadline:
         complete = not sel.empty and sel.index[-1] + _BAR >= deadline
