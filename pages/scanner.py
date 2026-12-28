@@ -6187,7 +6187,8 @@ def _index_scalp_table_html(results: dict, as_of=None) -> str:
 
 
 def _index_scalp_plans_html(plans: list, closed: bool) -> str:
-    """Open (closed=False) or recently closed Index Scalp plans."""
+    """Open (closed=False) or recently closed Index Scalp plans. A hit SL / target box is filled green."""
+    hit_style = ' style="background:rgba(63,185,80,0.28);box-shadow:inset 0 0 0 1px #3fb950;"'
     def m(v):
         return f"₹{float(v):,.2f}" if v is not None else "—"
 
@@ -6204,12 +6205,15 @@ def _index_scalp_plans_html(plans: list, closed: bool) -> str:
             d = px - entry
             col = "#3fb950" if d > 0 else "#f85149" if d < 0 else "#8b949e"
             pnl = f'<span style="color:{col};">{d:+,.2f} ({d / entry * 100:+.2f}%)</span>'
+        marked = set()
         cells = [html.escape(p["index_name"]), f"{p['contract']['strike']:g} {p['direction']}",
                  f"{p['seen_at']:%d %b %H:%M}", m(entry), m(px), pnl]
         if closed:
             r = p.get("result_r")
             reason = p["closed_reason"] + (" (T1 hit)" if p.get("t1_hit_at")
                                            and p["closed_reason"] not in ("T1", "T2") else "")
+            if p["closed_reason"] in ("SL", "T1", "T2") or p.get("t1_hit_at"):
+                marked.add(len(cells) + 1)                  # the Reason box
             cells += [f"{p['closed_at']:%H:%M}", html.escape(reason), f"{r:+.2f}R" if r is not None else "—"]
         else:
             for key, level in (("stop_est", "stop"), ("t1_est", "t1"), ("t2_est", "t2")):
@@ -6217,11 +6221,14 @@ def _index_scalp_plans_html(plans: list, closed: bool) -> str:
                 if il[level] is None:
                     cells.append(html.escape(il.get("t2_status") or "T2 unavailable"))
                     continue
+                if hit:
+                    marked.add(len(cells))
                 tag = " · FVG-adjusted" if il.get(f"{level}_fvg_adjusted") else ""
                 cells.append(f'≈ {m(pr[key])}<div style="font-size:11px;color:var(--muted);">'
                              f'INDEX {il[level]:,.0f}{tag}{hit}</div>')
             cells.append(f"{p['time_stop']:%H:%M}")
-        rows.append('<tr class="ap-row">' + "".join(f"<td>{c}</td>" for c in cells) + "</tr>")
+        rows.append('<tr class="ap-row">' + "".join(
+            f"<td{hit_style if i in marked else ''}>{c}</td>" for i, c in enumerate(cells)) + "</tr>")
     head = "".join(f"<th>{h}</th>" for h in heads)
     body = "".join(rows) or f'<tr class="ap-row"><td colspan="{len(heads)}">None</td></tr>'
     return (f'<div style="overflow-x:auto;"><table class="ap-table"><thead><tr>{head}</tr></thead>'
