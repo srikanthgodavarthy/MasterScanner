@@ -49,6 +49,8 @@ LEVELS
     * INDEX levels (stop 1.0x, T1 1.5x, T2 3.0x of 5m ATR, from the last completed close) are the rule.
     * PREMIUM stop / T1 / T2 are delta-only ESTIMATES (they ignore gamma and theta), rounded to ~Rs0.5 and
       labelled as estimates. Entry is the observed ask.
+    * An unfilled opposing 5m fair value gap caps T1 / T2 at its near edge BEFORE the R:R gates, so a trade
+      without room is rejected. It does not change the four votes.
     * R:R is reported GROSS (estimated levels, no friction) and NET (entry at ask + slippage, exits after half
       the spread and slippage, percentage charges and, when the lot size is configured, flat brokerage). A
       signal needs both gross >= min_rr and net >= min_net_rr, computed with the chain's own delta; a contract
@@ -107,6 +109,9 @@ class ScalpSettings:
     last_entry_expiry_day: time = time(14, 15)
     time_stop_bars: int = 12           # 60 minutes from the start of the entry window
     hard_exit: time = time(15, 15)
+    # -- fair value gaps: an unfilled opposing 5m FVG caps the targets
+    fvg_filter: bool = True
+    fvg_min_gap_atr: float = 0.10      # smaller gaps are noise
     # -- contract
     target_delta: float = 0.55
     delta_min: float = 0.40
@@ -242,6 +247,41 @@ def track_state(dirs: list, exit_bars: int, reverse_bars: int) -> tuple:
     return states, segs, reversals
 
 
+def opposing_fvg(bars: pd.DataFrame, direction: str, price: float, atr: float,
+                 S: ScalpSettings) -> Optional[dict]:
+    """Nearest UNFILLED fair value gap standing in the trade's way, from completed bars: a bearish gap above a CE,
+    a bullish gap below a PE. Same 3-candle definition as utils.smc_engine.detect_fvg; all three candles must be
+    in one session (an overnight gap is not an FVG). Later wicks shrink a gap, and crossing its far edge fills it.
+    Returns {"low", "high", "pts", "formed"}; pts is the distance to the near edge (0 = price is inside)."""
+    from utils.smc_engine import detect_fvg
+    bull, bear, top, bottom = detect_fvg(bars["high"], bars["low"])
+    flags = bear if direction == CE else bull
+    days = pd.DatetimeIndex(bars.index).date
+    best = None
+    for i in range(2, len(bars)):
+        if not flags.iat[i] or days[i] != days[i - 2]:
+            continue
+        lo, hi = float(bottom.iat[i]), float(top.iat[i])
+        if hi - lo < S.fvg_min_gap_atr * atr:
+            continue
+        later = bars.iloc[i + 1:]
+        if direction == CE:
+            if not later.empty:
+                lo = max(lo, float(later["high"].max()))
+            if lo >= hi or price >= hi:
+                continue
+            pts = max(lo - price, 0.0)
+        else:
+            if not later.empty:
+                hi = min(hi, float(later["low"].min()))
+            if hi <= lo or price <= lo:
+                continue
+            pts = max(price - hi, 0.0)
+        if best is None or pts < best["pts"]:
+            best = {"low": lo, "high": hi, "pts": pts, "formed": bars.index[i]}
+    return best
+
+
 # ══════════════════════════════════════════════════════════════════
 #  Feed validation
 # ══════════════════════════════════════════════════════════════════
@@ -311,7 +351,7 @@ def evaluate_direction(idx_df: pd.DataFrame, fut_df: Optional[pd.DataFrame], now
                  "time_stop": None, "trend_since": None, "reversals": 0, "streaks": 0, "atr": None,
                  "close": None, "ema9": None, "ema21": None, "vwap": None, "orb_high": None, "orb_low": None,
                  "open": None, "extension": None, "last_bar": None, "vwap_available": False,
-                 "prev_close": None, "day_chg_pct": None, "feed_notes": [], "checks": {}}
+                 "prev_close": None, "day_chg_pct": None, "fvg": None, "feed_notes": [], "checks": {}}
     bars = _completed(idx_df, now)
     if bars.empty:
         out["blocked"] = ("No completed intraday bars (market closed, feed empty, or Upstox calls were refused "
@@ -455,6 +495,8 @@ def evaluate_direction(idx_df: pd.DataFrame, fut_df: Optional[pd.DataFrame], now
         out["blocked"] = (f"Entry window {since:%H:%M}-{deadline:%H:%M} has run out (trend since {trend_since:%H:%M}); "
                           f"waiting for a pullback to EMA9 and a resumption for a fresh entry")
         return out
+    if S.fvg_filter:
+        out["fvg"] = opposing_fvg(bars, raw, c_last, a_last, S)
     out["direction"] = raw
     return out
 
@@ -562,16 +604,29 @@ def round_trip_fees_per_unit(buy_value: float, sell_value: float, index: str,
 
 
 def build_levels(direction: str, spot: float, atr: float, contract: dict,
-                 settings: ScalpSettings = DEFAULT_SETTINGS, index: str = "") -> tuple:
+                 settings: ScalpSettings = DEFAULT_SETTINGS, index: str = "",
+                 fvg: Optional[dict] = None) -> tuple:
     """(levels | None, reason). levels = {"index": exact rule levels, "premium": observed quote + delta-only
     ESTIMATES, "rr_gross", "rr_net", "costs"}. See the module docstring."""
     S = settings
     sign = 1.0 if direction == CE else -1.0
     stop_pts, t1_pts, t2_pts = S.stop_atr * atr, S.t1_atr * atr, S.t2_atr * atr
+    fvg_capped = False
+    if fvg is not None:
+        room = fvg["pts"]
+        zone = f"{fvg['low']:,.0f}-{fvg['high']:,.0f}"
+        if room <= 0:
+            return None, f"Price is inside an unfilled opposing FVG ({zone})"
+        if room < t2_pts:
+            fvg_capped = True
+            t1_pts = min(t1_pts, room)
+            t2_pts = max(t1_pts, room)
+    blocked_by = f" -- only {fvg['pts']:.0f} pts of room to the opposing FVG ({zone})" if fvg_capped else ""
     idx_levels = {
         "ref": round(spot, 2), "stop": round(spot - sign * stop_pts, 2), "t1": round(spot + sign * t1_pts, 2),
         "t2": round(spot + sign * t2_pts, 2), "stop_pts": round(stop_pts, 1), "t1_pts": round(t1_pts, 1),
         "t2_pts": round(t2_pts, 1),
+        "fvg": dict(fvg) if fvg_capped else None,
     }
     ask, bid, ltp = contract.get("ask"), contract.get("bid"), contract["ltp"]
     entry = ask or ltp
@@ -595,10 +650,10 @@ def build_levels(direction: str, spot: float, atr: float, contract: dict,
     net_risk = entry_fill - stop_fill + fee_s
     rr_net = net_reward / net_risk if (net_reward > 0 and net_risk > 0) else 0.0
     if rr_gross < S.min_rr:
-        return None, f"Gross R:R {rr_gross:.2f} below the {S.min_rr:g} minimum"
+        return None, f"Gross R:R {rr_gross:.2f} below the {S.min_rr:g} minimum{blocked_by}"
     if rr_net < S.min_net_rr:
         return None, (f"Net R:R {rr_net:.2f} (gross {rr_gross:.2f}) below the {S.min_net_rr:g} minimum after "
-                      f"slippage, spread and charges")
+                      f"slippage, spread and charges{blocked_by}")
     step = S.premium_round
     return {
         "index": idx_levels,
@@ -648,7 +703,7 @@ def evaluate_index(index: str, idx_df: pd.DataFrame, fut_df: Optional[pd.DataFra
     if contract is None:
         res.update(reason=why, direction=dr["direction"])
         return res
-    levels, why = build_levels(dr["direction"], dr["close"], dr["atr"], contract, S, index)
+    levels, why = build_levels(dr["direction"], dr["close"], dr["atr"], contract, S, index, dr["fvg"])
     if levels is None:
         res.update(reason=why, direction=dr["direction"])
         return res

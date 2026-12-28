@@ -88,17 +88,23 @@ def replay_day(index: str, idx_df: pd.DataFrame, fut_df: Optional[pd.DataFrame],
         key = (dr["direction"], dr["since"])
         if key in seen or k + 1 >= len(today):
             continue
+        atr = dr["atr"]
+        stop_pts, t1_pts, t2_pts = S.stop_atr * atr, S.t1_atr * atr, S.t2_atr * atr
+        gap = dr["fvg"]                                     # same cap and gross gate as build_levels()
+        if gap is not None and gap["pts"] < t2_pts:
+            t1_pts, t2_pts = min(t1_pts, gap["pts"]), max(min(t1_pts, gap["pts"]), gap["pts"])
+            if t1_pts / stop_pts < S.min_rr:
+                continue
         seen.add(key)
         sign = 1.0 if dr["direction"] == CE else -1.0
-        atr = dr["atr"]
         entry = float(today["open"].iloc[k + 1])
-        sim = _simulate(today.iloc[k + 1:], sign, entry, S.stop_atr * atr, S.t1_atr * atr, S.t2_atr * atr,
+        sim = _simulate(today.iloc[k + 1:], sign, entry, stop_pts, t1_pts, t2_pts,
                         dr["time_stop"])
         sim["r_t1"] -= cost_r
         sim["r_t2"] -= cost_r
         trades.append({"index": index, "day": day, "direction": dr["direction"], "since": dr["since"],
                        "decided_at": now, "entry": entry, "atr": round(atr, 2), "score": dr["score"],
-                       "vwap": dr["vwap_available"], **sim})
+                       "vwap": dr["vwap_available"], "fvg_capped": gap is not None and gap["pts"] < S.t2_atr * atr, **sim})
     return trades
 
 

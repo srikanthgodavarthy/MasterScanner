@@ -6089,6 +6089,9 @@ def _index_scalp_table_html(results: dict, as_of=None) -> str:
             row_notes.insert(0, "⚠ expiry day: extreme gamma/theta")
         if pr.get("loss_capped"):
             row_notes.append("stop capped at 35% of premium")
+        gap = il.get("fvg")
+        if gap:
+            row_notes.append(f"targets capped at FVG {gap['low']:,.0f}–{gap['high']:,.0f}")
         dte = r.get("dte")
         dte_txt = f" ({dte}d)" if dte is not None else ""
         sig = ('<span style="font-weight:700;">' + f"{c['strike']:g}" + '</span> '
@@ -6135,7 +6138,7 @@ def _index_scalp_table_html(results: dict, as_of=None) -> str:
         lot_note = (" Net R:R excludes flat brokerage until a lot size is set in ScalpSettings." if any_sig else "")
         foot = (f'<div style="font-size:11px;color:var(--muted);margin-top:4px;line-height:1.5;">'
                 f'<b>≈</b> premium stop / targets are delta-only estimates (no gamma or theta); the <b>INDEX</b> line '
-                f'under each is the exact rule: stop 1.0× / T1 1.5× / T2 3.0× of 5-minute ATR. Entry and levels are '
+                f'under each is the exact rule: stop 1.0× / T1 1.5× / T2 3.0× of 5-minute ATR, targets capped at an unfilled opposing FVG. Entry and levels are '
                 f'locked when first seen (reset if the app restarts). Exit at the time stop if neither is hit.'
                 f'{lot_note}<br>'
                 f'Updated {as_of:%H:%M:%S} IST · refreshes every {_FO_SCAN_REFRESH_SECS}s · CMP and signals: '

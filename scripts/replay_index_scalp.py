@@ -25,9 +25,12 @@ def main() -> int:
     ap.add_argument("--indices", nargs="+", default=["NIFTY", "BANKNIFTY", "SENSEX"])
     ap.add_argument("--cost-r", type=float, default=0.0, help="flat friction per trade, in R (stop distances)")
     ap.add_argument("--csv", default="")
+    ap.add_argument("--no-fvg", action="store_true", help="replay without the opposing-FVG filter, for comparison")
     a = ap.parse_args()
 
     from utils import upstox_client as uc
+    from dataclasses import replace
+
     from utils.index_scalp import DEFAULT_SETTINGS
     from utils.index_scalp_replay import replay_history, summarize
     from utils.nse_calendar import ist_today
@@ -45,7 +48,7 @@ def main() -> int:
             continue
         sessions = [d for d in sorted({x for x in pd.DatetimeIndex(idx.index).date}) if d >= to_date - timedelta(days=a.days)]
         print(f"{index}: {len(idx)} index bars, {len(fut)} futures bars, {len(sessions)} sessions replayed")
-        tr = replay_history(index, idx, fut if not fut.empty else None, DEFAULT_SETTINGS, a.cost_r, sessions)
+        tr = replay_history(index, idx, fut if not fut.empty else None, replace(DEFAULT_SETTINGS, fvg_filter=not a.no_fvg), a.cost_r, sessions)
         if not tr.empty:
             frames.append(tr)
             print(summarize(tr).to_string(), "\n")
