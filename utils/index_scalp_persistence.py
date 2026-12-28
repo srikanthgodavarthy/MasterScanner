@@ -21,6 +21,7 @@ import pandas as pd
 
 from utils import db
 from utils import option_analytics as oa
+from utils import option_validation as ov
 
 logger = logging.getLogger(__name__)
 
@@ -182,6 +183,10 @@ def sync_index(index: str, res: dict, bars: pd.DataFrame, chain_rows: list, load
             still_open.append(plan)
         if bid is not None:
             change["last_premium"] = bid
+            if bars is not None and not bars.empty and change.get("status") != "CLOSED":
+                row = ov.scalp_forecast(plan, float(bars["close"].iloc[-1]), bid, now)
+                if row:                                              # at most one sample per 5 minutes
+                    ov.log("scalp_forecast", f"{plan['plan_id']}|{now.hour:02d}{now.minute // 5 * 5:02d}", now, row)
             live = _live_greeks(plan, bid, bars, now)
             if live:
                 change["contract"] = {**plan["contract"], "live": live}

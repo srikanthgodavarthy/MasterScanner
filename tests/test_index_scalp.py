@@ -262,7 +262,7 @@ def test_zero_volume_futures_gives_no_vwap():
 
 # ── contract: freshness + liquidity ───────────────────────────────
 def _leg(ltp, bid, ask, delta, oi=200000, vol=5000, key="K"):
-    return {"instrument_key": key, "market_data": {"ltp": ltp, "bid_price": bid, "ask_price": ask,
+    return {"instrument_key": key, "market_data": {"ltp": ltp, "bid_qty": 10000, "ask_qty": 10000, "bid_price": bid, "ask_price": ask,
                                                     "oi": oi, "volume": vol},
             "option_greeks": {"delta": delta, "gamma": 0.001}}
 
@@ -273,8 +273,8 @@ def _chain(spot=25500, step=50, chain_spot=None):
         strike = spot + k * step
         dce = max(0.05, min(0.95, 0.5 - k * 0.08))
         rows.append({"strike_price": strike, "underlying_spot_price": chain_spot or spot,
-                     "call_options": _leg(max(5, 120 - k * 40), 118 - k * 40, 121 - k * 40, dce, key=f"C{strike}"),
-                     "put_options": _leg(max(5, 120 + k * 40), 118 + k * 40, 121 + k * 40, -(1 - dce), key=f"P{strike}")})
+                     "call_options": _leg(max(5, 120 - k * 40), 119.75 - k * 40, 120.25 - k * 40, dce, key=f"C{strike}"),
+                     "put_options": _leg(max(5, 120 + k * 40), 119.75 + k * 40, 120.25 + k * 40, -(1 - dce), key=f"P{strike}")})
     return rows
 
 
@@ -458,6 +458,7 @@ def fake_upstox(monkeypatch):
         calls["chain"] += 1
         return _chain(spot=int(round(float(td["close"].iloc[-1]) / 50) * 50), chain_spot=float(td["close"].iloc[-1]))
     monkeypatch.setattr(uc, "_get_option_chain_with_retry", chain)
+    monkeypatch.setattr(sc, "_lot_sizes", lambda indices, day: {i: 75 for i in indices})
     return calls, _close(td)
 
 

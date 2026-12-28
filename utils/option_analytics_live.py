@@ -53,11 +53,9 @@ def analyse_plan(plan: dict, strike_premiums: dict, spot: float, next_premiums: 
     if near is None:
         row["Note"] = "no usable ATM IV"
         return row
-    hold = min(2.0, years * 365.0)
-    sigma_day = spot * near / math.sqrt(365.0)
-    sign = 1.0 if direction == "CE" else -1.0
-    target, stop = spot + sign * sigma_day * math.sqrt(hold), spot - sign * 0.7 * sigma_day * math.sqrt(hold)
-    args = (spot, direction, target, stop, years, hold, sigma_day)
+    horizon = min(2.0 / oa.TD_YEAR, years)
+    move = spot * near * math.sqrt(horizon)          # no forecast on this screen: implied vol is used for both
+    args = (spot, direction, move, 0.7 * move, years, horizon, near)
     rep = oa.strike_report(strike_premiums, strike, *args, order_qty=lot or 0)
     spread = oa.best_debit_spread(strike_premiums, strike, *args)
     term = None
@@ -65,28 +63,37 @@ def analyse_plan(plan: dict, strike_premiums: dict, spot: float, next_premiums: 
         term = oa.term_structure(near, oa.atm_iv(next_premiums, spot, oa.years_to_expiry(next_expiry, now)))
     skew = oa.skew_25d(strike_premiums, spot, years)
     if rep:
-        row.update({"IV": rep["iv"], "vs ATM %": rep["rich_pct"], "Exec": rep["exec_grade"],
-                    "P(target)": f"{rep['p_target']:.0%}", "P(stop)": f"{rep['p_stop']:.0%}",
-                    "EV %": rep["ev_pct"]})
+        row.update({"IV": rep["iv"], "vs ATM %": rep["rich_pct"], "Exec": rep["exec_grade"]})
     row["Skew 25d"] = skew
     row["Term"] = f"{term['shape']} ({term['slope_pts']:+.1f})" if term else None
     if spread:
-        row["Best spread"] = f"{spread['long_strike']:g}/{spread['short_strike']:g} EV {spread['ev_pct']:+.1f}%"
+        row["Best spread"] = f"{spread['long_strike']:g}/{spread['short_strike']:g} debit {spread['debit']:g}"
     return row
 
 
-def portfolio(dore_rows: list, scalp_plans: list, spots: dict, lots: dict) -> dict:
-    """Net Greeks of ENTERED positions, one lot per plan (per unit where the lot size is unknown)."""
-    rows = [r for r in dore_rows if r.get("status") == "ACTIVE"]
+def portfolio(dore_rows: list, scalp_plans: list, spots: dict, lots: dict, filled: dict = None) -> dict:
+    """Net Greeks of ENTERED positions. `filled` = {plan key: open units from recorded fills}: those plans count at
+    their filled size (0 = closed, excluded); the rest at one lot (one unit where the lot size is unknown)."""
+    filled = filled or {}
+    rows = [dict(r, _key=r.get("contract_key")) for r in dore_rows if r.get("status") == "ACTIVE"]
     for p in scalp_plans:
         live = (p.get("contract") or {}).get("live") or {}
         rows.append({"symbol": p["index_name"], "status": "OPEN", "live_delta": live.get("delta"),
-                     "live_theta": live.get("theta"), "live_vega": live.get("vega")})
+                     "live_theta": live.get("theta"), "live_vega": live.get("vega"), "_key": p.get("plan_id")})
         spots.setdefault(p["index_name"], live.get("spot"))
-    return book_greeks(rows, spots, lot_size_by_symbol=lots)
+    sized = []
+    for r in rows:
+        units = filled.get(r.get("_key"), lots.get(r["symbol"], 1))
+        if units == 0:
+            continue
+        sized.append(dict(r, **{k: r[k] * units for k in ("live_delta", "live_theta", "live_vega")
+                                if r.get(k) is not None}))
+    out = book_greeks(sized, spots)
+    out["lot_defaulted"] = sorted({r["symbol"] for r in sized if r.get("_key") not in filled and r["symbol"] not in lots})
+    return out
 
 
-def load(dore_rows: list, scalp_plans: list, now: datetime) -> tuple:
+def load(dore_rows: list, scalp_plans: list, now: datetime, filled: dict = None) -> tuple:
     """(analytics rows for DORE plans, portfolio dict). One failing symbol never hides the others."""
     from utils import upstox_client as uc
     cache, spots, lots, out = {}, {}, {}, []
@@ -112,4 +119,4 @@ def load(dore_rows: list, scalp_plans: list, now: datetime) -> tuple:
         except Exception:                                       # noqa: BLE001
             logger.warning("[option_analytics] %s failed", symbol, exc_info=True)
             out.append({"Plan": symbol, "Note": "could not load"})
-    return out, portfolio(dore_rows, scalp_plans, spots, lots)
+    return out, portfolio(dore_rows, scalp_plans, spots, lots, filled)

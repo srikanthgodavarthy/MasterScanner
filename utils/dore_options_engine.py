@@ -733,7 +733,8 @@ class DoreOptionsSettings:
     # Greek-aware strike ranking (utils/option_analytics.py): among the three tier candidates that pass the
     # liquidity checks, make the one with the highest model EV% primary. Skipped when the strike is
     # structurally anchored or rotation forced Conservative. The model is not calibrated to outcomes.
-    enable_greek_strike_ranking: bool = True
+    enable_greek_strike_ranking: bool = False     # activate after validation; off = shadow logging only
+    show_model_probabilities: bool = False
     greek_ranking_min_ev_edge_pct: float = 2.0
 
     # Scenario horizon in CALENDAR days -- mirrors
@@ -3320,29 +3321,34 @@ def _iv_skew_caution(ce_iv: Optional[float], pe_iv: Optional[float], dir_: str,
     return None
 
 
-def _greek_inputs(sig, years, settings) -> Optional[dict]:
-    """Underlying target (expected move), stop (1 ATR), hold and daily sigma for the model."""
+def _greek_inputs(sig, expiry, rv, settings) -> Optional[dict]:
+    """Underlying target (expected move) and stop (1 ATR) in points, trading time to expiry and of the hold,
+    and the realised volatility used as the forecast."""
     spot, atr, move = float(sig.current_price or 0), float(sig.atr or 0), float(sig.expected_move or 0)
-    if not (spot > 0 and atr > 0 and move > 0 and years and years > 0):
+    years = oa.years_to_expiry(expiry, _now_ist_naive())
+    if not (spot > 0 and atr > 0 and move > 0 and years and rv):
         return None
-    hold = max(0.05, min(float(settings.greeks_scenario_hold_days), years * 365.0))
-    return {"spot": spot, "atr": atr, "move": move, "years": years, "hold_days": hold,
-            "sigma_day": atr / oa.ATR_PER_SIGMA}
+    hold = float(settings.greeks_scenario_hold_days) * oa.TD_YEAR / 365.0 / oa.TD_YEAR
+    return {"spot": spot, "target": move, "stop": atr, "years": years, "horizon": min(hold, years), "sigma": rv}
 
 
-def _greek_report(sig, chain, dir_, strike, years, settings) -> Optional[dict]:
-    i = _greek_inputs(sig, years, settings)
+def _now_ist_naive():
+    from utils.time_utils import now_ist
+    return now_ist().replace(tzinfo=None)
+
+
+def _greek_report(sig, chain, dir_, strike, rv, settings) -> Optional[dict]:
+    i = _greek_inputs(sig, chain.expiry, rv, settings)
     if i is None or not chain.strike_premiums:
         return None
-    sign = 1.0 if dir_ == CE else -1.0
     key = strike if strike in chain.strike_premiums else round(strike, 2)
-    return oa.strike_report(chain.strike_premiums, key, i["spot"], dir_, i["spot"] + sign * i["move"],
-                            i["spot"] - sign * i["atr"], years, i["hold_days"], i["sigma_day"])
+    return oa.strike_report(chain.strike_premiums, key, i["spot"], dir_, i["target"], i["stop"],
+                            i["years"], i["horizon"], i["sigma"])
 
 
-def _greek_tier_reports(sig, chain, dir_, strikes, years, settings) -> dict:
+def _greek_tier_reports(sig, chain, dir_, strikes, rv, settings) -> dict:
     try:
-        return {k: _greek_report(sig, chain, dir_, v["strike"], years, settings) for k, v in strikes.items()}
+        return {k: _greek_report(sig, chain, dir_, v["strike"], rv, settings) for k, v in strikes.items()}
     except Exception:                                   # noqa: BLE001 -- analytics never break a scan
         logger.warning("[DORE Options:%s] greek ranking failed", sig.symbol, exc_info=True)
         return {}
@@ -3362,21 +3368,22 @@ def _greek_primary(reports: dict, ok: dict, current: str, min_edge: float) -> st
     return current
 
 
-def _dore_analytics(sig, chain, dir_, strike, reports, label, ranked_from, years, settings) -> Optional[dict]:
+def _dore_analytics(sig, chain, dir_, strike, reports, label, ranked_from, ok, rv, settings) -> Optional[dict]:
     try:
         rep = reports.get(label)
         if not rep or rep["strike"] not in (strike, round(strike, 2)):
-            rep = _greek_report(sig, chain, dir_, strike, years, settings)     # structurally anchored strike
+            rep = _greek_report(sig, chain, dir_, strike, rv, settings)     # structurally anchored strike
         if not rep:
             return None
-        i = _greek_inputs(sig, years, settings)
-        sign = 1.0 if dir_ == CE else -1.0
-        spread = oa.best_debit_spread(chain.strike_premiums, rep["strike"], i["spot"], dir_,
-                                      i["spot"] + sign * i["move"], i["spot"] - sign * i["atr"],
-                                      years, i["hold_days"], i["sigma_day"])
+        i = _greek_inputs(sig, chain.expiry, rv, settings)
+        spread = oa.best_debit_spread(chain.strike_premiums, rep["strike"], i["spot"], dir_, i["target"],
+                                      i["stop"], i["years"], i["horizon"], i["sigma"])
+        shadow = _greek_primary(reports, ok, label, settings.greek_ranking_min_ev_edge_pct)
         return {**rep, "tier_ev_pct": {k: r["ev_pct"] for k, r in reports.items() if r},
-                "ranked_from": ranked_from, "skew_25d": oa.skew_25d(chain.strike_premiums, i["spot"], years),
-                "best_spread": spread,
+                "ranked_from": ranked_from, "shadow_label": shadow,
+                "shadow_strike": reports[shadow]["strike"] if reports.get(shadow) else rep["strike"],
+                "shadow_debit": reports[shadow]["debit"] if reports.get(shadow) else rep["debit"],
+                "skew_25d": oa.skew_25d(chain.strike_premiums, i["spot"], i["years"]), "best_spread": spread,
                 "better_structure": ("SPREAD" if spread and spread["ev_pct"] > rep["ev_pct"] else "SINGLE")}
     except Exception:                                   # noqa: BLE001
         logger.warning("[DORE Options:%s] analytics failed", sig.symbol, exc_info=True)
@@ -5074,8 +5081,9 @@ def compute_dore_trade_plan(
     # _primary_label] closes that gap; the other two tiers remaining
     # unliquid is a legitimate, surfaced state (their StrikeCandidate
     # premium/risk/reward simply come back None), not a rejection reason.
+    _rv = oa.realised_vol_daily(open_prices, high_prices, low_prices, close_prices)
     _rotation_forced = (rotation_aligned <= -settings.sector_rotation_defensive_at)
-    _tier_reports, _ranked_from = _greek_tier_reports(sig, chain, dir_, strikes, _yrs_left, settings), None
+    _tier_reports, _ranked_from = _greek_tier_reports(sig, chain, dir_, strikes, _rv, settings), None
     if settings.enable_greek_strike_ranking and not _anchor_applied and not _rotation_forced:
         _best = _greek_primary(_tier_reports, per_label_ok, _primary_label,
                                settings.greek_ranking_min_ev_edge_pct)
@@ -5423,17 +5431,18 @@ def compute_dore_trade_plan(
         gamma_blast=_gamma_blast,
         strike_oi=_strike_oi,
         analytics=_dore_analytics(sig, chain, dir_, primary.strike, _tier_reports, _primary_label,
-                                  _ranked_from, _yrs_left, settings),
+                                  _ranked_from,
+                                  {} if (_anchor_applied or _rotation_forced) else per_label_ok, _rv, settings),
     )
     _an = _plan_out.analytics
     if _an:
         _sp_an = _an.get("best_spread")
+        _prob = (f"P(target first) {_an['p_target']:.0%}, P(stop first) {_an['p_stop']:.0%}, EV {_an['ev_pct']:+.1f}%, "
+                 if settings.show_model_probabilities else "")
         _plan_out.reasons = list(_plan_out.reasons or []) + [
             (f"Greek ranking: {_an['ranked_from']} replaced by the higher-EV tier. " if _an["ranked_from"] else "")
-            + f"Model (uncalibrated): P(target first) {_an['p_target']:.0%}, P(stop first) {_an['p_stop']:.0%}, "
-            + f"EV {_an['ev_pct']:+.1f}%, IV {_an['iv']:.1f}, execution {_an['exec_grade']}"
-            + (f"; debit spread {_sp_an['long_strike']:g}/{_sp_an['short_strike']:g} models better "
-               f"(EV {_sp_an['ev_pct']:+.1f}%)" if _an["better_structure"] == "SPREAD" else "")]
+            + f"Model (uncalibrated): {_prob}IV {_an['iv']:.1f} vs realised {_an['realised_vol']:.1f}, "
+            + f"execution {_an['exec_grade']}"]
     if _high_iv_route is None:
         return _plan_out
     _spread = build_high_iv_spread(

@@ -5870,6 +5870,40 @@ def _render_dore_inactive_remove_controls(rows_df: pd.DataFrame) -> None:
                   on_click=_remove_inactive_dore_plans, args=([r.get("contract_key")],))
 
 
+def _render_filled_positions(options: dict, key: str) -> None:
+    """Record and show actual fills. `options` = {position key: (label, current bid or None)}."""
+    try:
+        from utils import position_accounting as pa
+        from utils.time_utils import now_ist
+        with st.expander("🧾 Filled positions (your actual trades)", expanded=False):
+            fills = pa.by_position(pa.load_fills())
+            labels = {k: v[0] for k, v in options.items()}
+            labels.update({k: f[0]["label"] for k, f in fills.items() if k not in labels})
+            if labels:
+                pos = st.selectbox("Position", list(labels), format_func=labels.get, key=f"fill_pos_{key}")
+                a, b, c = st.columns(3)
+                side = a.selectbox("Side", ["BUY", "SELL"], key=f"fill_side_{key}")
+                qty = b.number_input("Quantity (units)", min_value=1, step=1, key=f"fill_qty_{key}")
+                price = c.number_input("Fill price", min_value=0.05, step=0.05, key=f"fill_px_{key}")
+                if st.button("Record fill", key=f"fill_save_{key}"):
+                    try:
+                        pa.record_fill(pos, labels[pos], side, int(qty), float(price), now_ist().replace(tzinfo=None))
+                        st.rerun()
+                    except ValueError as exc:
+                        st.error(str(exc))
+            rows = []
+            for k, f in fills.items():
+                acc = pa.account(f, options.get(k, (None, None))[1])
+                rows.append({"Position": f[0]["label"], "Open qty": acc["open_qty"], "Avg": acc["avg_price"],
+                             "Realised net ₹": acc["realised_net"], "Unrealised net ₹": acc["unrealised_net"],
+                             "Charges ₹": acc["charges"]})
+            if rows:
+                st.dataframe(pd.DataFrame(rows), hide_index=True, use_container_width=True)
+    except Exception:
+        logger.warning("[scanner] filled positions unavailable", exc_info=True)
+        st.caption("Filled positions unavailable. Create the option_fills table first if this is the first run.")
+
+
 def _render_option_analytics(dore_rows: list) -> None:
     """IV, probabilities, execution, skew, term structure, spread alternative and book Greeks. On demand only."""
     try:
@@ -5887,17 +5921,23 @@ def _render_option_analytics(dore_rows: list) -> None:
                 logger.warning("[scanner] scalp plans unavailable for portfolio Greeks", exc_info=True)
                 scalps = []
                 st.caption("Index Scalp positions could not be read and are NOT in the totals.")
-            rows, book = live.load(dore_rows, scalps, now_ist().replace(tzinfo=None))
+            try:
+                from utils import position_accounting as pa
+                filled = {k: pa.account(f)["open_qty"] for k, f in pa.by_position(pa.load_fills()).items()}
+            except Exception:
+                filled = {}
+                st.caption("Recorded fills could not be read: sizes below assume one lot per plan.")
+            rows, book = live.load(dore_rows, scalps, now_ist().replace(tzinfo=None), filled)
             a, b, c, d = st.columns(4)
             a.metric("₹ delta per 1% move", f"{book['delta_rs_per_1pct_nifty']:,.0f}")
             b.metric("₹ theta per day", f"{book['theta_rs_per_day']:,.0f}")
             c.metric("₹ vega per IV point", f"{book['vega_rs_per_iv_pt']:,.0f}")
             d.metric("Positions counted", f"{book['n_in_delta']}/{book['n_plans']}")
-            st.caption("Entered positions, one lot each; beta taken as 1."
+            st.caption("Filled size where recorded, else one lot per entered plan; beta taken as 1."
                        + (f" Lot size unknown (per unit): {', '.join(book['lot_defaulted'])}." if book["lot_defaulted"] else ""))
             if rows:
                 st.dataframe(pd.DataFrame(rows), hide_index=True, use_container_width=True)
-                st.caption("Model estimates, not calibrated. Target / stop here are +1 / -0.7 sigma over up to 2 days.")
+                st.caption("Model estimates, not calibrated; IV is on a trading-day clock. The spread shown is a comparison only.")
     except Exception:
         logger.exception("[scanner] option analytics failed (non-fatal)")
         st.caption("Option analytics unavailable.")
@@ -5997,6 +6037,8 @@ def _render_dore_options_active_plans_tab() -> None:
                 st.markdown(_dore_options_active_plans_table_html(prev_df), unsafe_allow_html=True)
         _render_dore_greeks_detail([r for r in active_all if r.get("status") == "ACTIVE"])
         _render_option_analytics(all_rows)
+        _render_filled_positions({r["contract_key"]: (f"{r['symbol']} {r['strike']:g} {r['direction']}", r.get("current_premium"))
+                                  for r in all_rows if r.get("contract_key")}, "dore")
         if overflow_rows:
             try:
                 with st.expander(f"➕ More active plans ({len(overflow_rows)})", expanded=False):
@@ -6195,8 +6237,9 @@ def _index_scalp_table_html(results: dict, as_of=None) -> str:
         rr_c = pnl_c + _sub(f"Net R:R {lv['rr_net']:.2f} · gross {lv['rr_gross']:.2f}")
         an = lv.get("analytics") or {}
         if an:
-            if an.get("p_t1") is not None:
-                rr_c += _sub(f"P(T1 first) {an['p_t1']:.0%} · P(SL first) {an['p_sl']:.0%}")
+            from utils.index_scalp import DEFAULT_SETTINGS
+            if DEFAULT_SETTINGS.show_model_probabilities and an.get("p_t1") is not None:
+                rr_c += _sub(f"Model, {DEFAULT_SETTINGS.probability_label}: P(T1 first) {an['p_t1']:.0%} · P(SL first) {an['p_sl']:.0%}")
             rich = f" · {an['rich_pct']:+.0f}% vs ATM IV" if an.get("rich_pct") is not None else ""
             entry_sub += _sub(f"IV {an['iv']:.1f}{rich} · Exec {an['exec_grade']}")
         rows.append(
@@ -6287,6 +6330,9 @@ def _index_scalp_history():
         if open_plans:
             st.markdown("**Open Scalp Trades**")
             st.markdown(_index_scalp_plans_html(open_plans, closed=False), unsafe_allow_html=True)
+        _render_filled_positions({p["plan_id"]: (f"{p['index_name']} {p['contract']['strike']:g} {p['direction']} "
+                                                 f"{p['seen_at']:%d %b %H:%M}", p.get("last_premium"))
+                                  for p in open_plans}, "scalp")
         with st.expander("🗂️ Recently Closed Scalp Trades — SL · T1 · T2 · Time", expanded=False):
             st.markdown(_index_scalp_plans_html(store.load_closed(30), closed=True), unsafe_allow_html=True)
     except Exception:

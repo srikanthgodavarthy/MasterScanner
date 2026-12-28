@@ -222,7 +222,11 @@ def _plan(settings, bullish=True, days=2):
 
 
 @pytest.mark.parametrize("bullish", [True, False])
-def test_gamma_blast_never_changes_a_decision(bullish):
+def test_gamma_blast_never_changes_a_decision(bullish, monkeypatch):
+    # freeze the fractional time to expiry: two builds would otherwise differ by the milliseconds between them
+    import utils.nse_calendar as cal
+    real, frozen = cal.years_to_expiry, {}
+    monkeypatch.setattr(cal, "years_to_expiry", lambda e, *a: frozen.setdefault(str(e), real(e, *a)))
     on = _plan(DoreOptionsSettings(enable_gamma_blast=True), bullish)
     off = _plan(DoreOptionsSettings(enable_gamma_blast=False), bullish)
     assert isinstance(on, OptionTradePlan) and isinstance(off, OptionTradePlan)
