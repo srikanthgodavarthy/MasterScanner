@@ -23,7 +23,8 @@ DIRECTION -- four votes (+1 / -1 / 0) per completed bar
     ORB   : close beyond the first-15-minute high / low, evaluated only once the range is complete and only if
             the feed really starts at 09:15
     OPEN  : close vs today's open, beyond a neutral band
-    CE needs a score >= +min_agree, PE <= -min_agree.
+    CE needs a score >= +min_agree, PE <= -min_agree (with 3: at least three agreeing and none against).
+    "Agreement n/4" is the count of votes on the selected side; it is not a probability.
 
 SIGNAL STATE MACHINE (explicit, so "since", "age" and "reversals" mean one thing)
     * Entering a signal: one qualifying bar. `trend_since` is that bar's start.
@@ -50,7 +51,9 @@ LEVELS
       labelled as estimates. Entry is the observed ask.
     * R:R is reported GROSS (estimated levels, no friction) and NET (entry at ask + slippage, exits after half
       the spread and slippage, percentage charges and, when the lot size is configured, flat brokerage). A
-      signal needs both gross >= min_rr and net >= min_net_rr.
+      signal needs both gross >= min_rr and net >= min_net_rr, computed with the chain's own delta; a contract
+      with no delta does not qualify.
+    * The first sighting of a window locks strike, ask and levels (in memory) so P&L has a fixed basis.
     * Quote freshness: Upstox option-chain market data carries no timestamp, so freshness is inferred -- the
       chain's own underlying price must agree with the latest index bar, and the last trade must sit near the
       bid/ask mid.
@@ -61,6 +64,7 @@ judgement calls. Charge rates are ASSUMPTIONS -- check them against your broker'
 """
 from __future__ import annotations
 
+import copy
 import logging
 import math
 from dataclasses import dataclass, field
@@ -146,6 +150,24 @@ def _num(v) -> Optional[float]:
     except (TypeError, ValueError):
         return None
     return f if math.isfinite(f) else None
+
+
+def day_change_pct(price, prev_close) -> Optional[float]:
+    """% change on the previous close. None when either price is missing, non-finite (NaN/inf) or not positive."""
+    p, q = _num(price), _num(prev_close)
+    if p is None or q is None or p <= 0 or q <= 0:
+        return None
+    return round((p / q - 1.0) * 100.0, 2)
+
+
+def agreement(votes: Optional[dict], direction: Optional[str] = None) -> tuple:
+    """(n, side): votes agreeing with `direction`. With no direction selected, the side with more votes; side is
+    None on a tie (n is then the count on either side). A 0 / unavailable vote agrees with neither."""
+    values = list((votes or {}).values())
+    up, down = values.count(1), values.count(-1)
+    if direction is None:
+        direction = CE if up > down else PE if down > up else None
+    return (up if direction == CE else down if direction == PE else up), direction
 
 
 def atr_series(df: pd.DataFrame, n: int) -> pd.Series:
@@ -295,14 +317,20 @@ def evaluate_direction(idx_df: pd.DataFrame, fut_df: Optional[pd.DataFrame], now
         out["blocked"] = ("No completed intraday bars (market closed, feed empty, or Upstox calls were refused "
                           "this refresh)")
         return out
+    td = _today(bars, now.date())
+    if not td.empty:                       # CMP and day change: one basis, filled even when the read is blocked
+        prior = bars[pd.DatetimeIndex(bars.index).date < now.date()]
+        prev_close = _num(prior["close"].iloc[-1]) if not prior.empty else None
+        out["last_bar"] = td.index[-1]
+        out["close"] = _num(td["close"].iloc[-1])
+        out["prev_close"] = prev_close if prev_close and prev_close > 0 else None
+        out["day_chg_pct"] = day_change_pct(out["close"], prev_close)
     if len(bars) < S.min_bars:
         out["blocked"] = "Not enough intraday bars yet"
         return out
-    td = _today(bars, now.date())
     if td.empty:
         out["blocked"] = "No bars for today yet (market closed or feed not started)"
         return out
-    out["last_bar"] = td.index[-1]
     if now.time() <= time(15, 40) and now - (td.index[-1] + BAR) > timedelta(minutes=S.stale_after_minutes):
         out["blocked"] = f"Stale intraday data (last completed bar {td.index[-1]:%H:%M})"
         return out
@@ -362,12 +390,8 @@ def evaluate_direction(idx_df: pd.DataFrame, fut_df: Optional[pd.DataFrame], now
     last = td.index[-1]
     a_last = _num(atr.at[last])
     c_last = float(td["close"].iloc[-1])
-    prior = bars[pd.DatetimeIndex(bars.index).date < today]
-    prev_close = float(prior["close"].iloc[-1]) if not prior.empty else None
-    out["prev_close"] = prev_close
-    out["day_chg_pct"] = round((c_last / prev_close - 1.0) * 100.0, 2) if prev_close else None
     lv = votes_hist[-1] or {"EMA9/21": 0, "VWAP": 0, "ORB": 0, "Open": 0, "score": 0}
-    out.update(close=c_last, ema9=float(ema9.at[last]), ema21=float(ema21.at[last]), atr=a_last,
+    out.update(ema9=float(ema9.at[last]), ema21=float(ema21.at[last]), atr=a_last,
                open=open_today, score=int(lv["score"]),
                orb_high=float(orh.at[last]) if or_mask.any() and not pd.isna(orh.at[last]) else None,
                orb_low=float(orl.at[last]) if or_mask.any() and not pd.isna(orl.at[last]) else None,
@@ -390,7 +414,7 @@ def evaluate_direction(idx_df: pd.DataFrame, fut_df: Optional[pd.DataFrame], now
         return out
     raw, state = dirs[-1], states[-1]
     if raw is None:
-        out["blocked"] = f"No agreement: score {out['score']:+d} (needs {S.min_agree} of 4 votes one way)"
+        out["blocked"] = f"No agreement: score {out['score']:+d} (needs a net {S.min_agree} of 4 votes one way)"
         return out
     if state != raw:
         out["blocked"] = (f"Reversal not confirmed: last bar votes {raw} against the running {state} signal "
@@ -409,7 +433,12 @@ def evaluate_direction(idx_df: pd.DataFrame, fut_df: Optional[pd.DataFrame], now
     # Nothing is offered before earliest_entry, so a trend that began in the opening minutes opens its window at
     # the first bar whose close is at/after that time -- not at 09:15, which would burn the window unseen.
     gate = datetime.combine(today, S.earliest_entry)
-    first_actionable = next((j for j, tt in enumerate(td.index) if tt + BAR >= gate), len(td) - 1)
+    first_actionable = next((j for j, tt in enumerate(td.index) if tt + BAR >= gate), None)
+    if first_actionable is None:                          # e.g. a lagging feed just after the gate
+        out["trend_since"] = trend_since
+        out["blocked"] = (f"Waiting for the first completed bar closing at/after {S.earliest_entry:%H:%M} "
+                          f"(latest closed {td.index[-1] + BAR:%H:%M}; trend since {trend_since:%H:%M})")
+        return out
     window_i = max(window_i, first_actionable)
     for i in range(window_i + 1, len(td)):
         ts = td.index[i]
@@ -439,7 +468,8 @@ def pick_contract(chain_rows: list, direction: str, spot: float, index: str,
     """(contract | None, reason). `spot` is the latest completed index bar close. Freshness is inferred (the
     chain carries no quote timestamp): the chain's own underlying must agree with `spot`, and each candidate's
     last trade must sit near its bid/ask mid. Among strikes passing the absolute-premium / spread / OI / volume
-    checks it takes the |delta| nearest the target; with no greeks it falls back to ATM (delta_known False)."""
+    checks it takes the |delta| nearest the target; with no greeks it falls back to ATM (delta_known False),
+    which build_levels() then rejects."""
     S = settings
     leg_key = "call_options" if direction == CE else "put_options"
     rows = [r for r in (chain_rows or []) if _num(r.get("strike_price")) is not None]
@@ -545,7 +575,9 @@ def build_levels(direction: str, spot: float, atr: float, contract: dict,
     }
     ask, bid, ltp = contract.get("ask"), contract.get("bid"), contract["ltp"]
     entry = ask or ltp
-    d = contract["delta"] if contract.get("delta_known") else 0.5
+    d = _num(contract.get("delta")) if contract.get("delta_known") else None
+    if d is None or d <= 0:
+        return None, "No delta from the option chain -- net R:R cannot be verified, so no trade qualifies"
     sl_raw = max(entry - d * stop_pts, entry * (1.0 - S.max_loss_pct))
     t1_raw, t2_raw = entry + d * t1_pts, entry + d * t2_pts
     risk, reward = entry - sl_raw, t1_raw - entry
@@ -574,7 +606,7 @@ def build_levels(direction: str, spot: float, atr: float, contract: dict,
             "entry": round(round(entry / 0.05) * 0.05, 2), "bid": bid, "ltp": ltp,
             "stop_est": _round_to(sl_raw, step), "t1_est": _round_to(t1_raw, step), "t2_est": _round_to(t2_raw, step),
             "method": "delta-only (ignores gamma and theta)", "delta_used": d,
-            "delta_known": bool(contract.get("delta_known")),
+            "delta_known": True,
             "loss_capped": (entry - d * stop_pts) < entry * (1.0 - S.max_loss_pct),
         },
         "rr_gross": round(rr_gross, 2), "rr_net": round(rr_net, 2),
@@ -625,6 +657,37 @@ def evaluate_index(index: str, idx_df: pd.DataFrame, fut_df: Optional[pd.DataFra
                trend_since=dr["trend_since"], votes=dr["votes"], atr=dr["atr"], time_stop=dr["time_stop"],
                vwap_available=dr["vwap_available"], feed_notes=dr["feed_notes"], expiry_day=(dte == 0),
                reversals=dr["reversals"])
+    return res
+
+
+# ══════════════════════════════════════════════════════════════════
+#  Entry anchor -- first sighting of a window locks the contract, ask and levels
+# ══════════════════════════════════════════════════════════════════
+
+_ENTRY_ANCHORS: dict = {}       # in memory: shared by sessions of one process, lost on restart
+
+
+def anchor_entry(res: dict, chain_rows: list, now: datetime, anchors: dict) -> dict:
+    """For a SIGNAL, reuse the strike, entry ask and levels first seen for this window, and mark it at that
+    strike's current BID (what it could be sold for). P&L is per unit, before charges. Not a fill record."""
+    for k in [k for k in anchors if k[1].date() != now.date()]:
+        anchors.pop(k, None)
+    if res.get("status") != "SIGNAL":
+        return res
+    key = (res["index"], res["since"], res["direction"], res.get("expiry"))
+    a = anchors.setdefault(key, {"contract": dict(res["contract"]), "levels": copy.deepcopy(res["levels"]),
+                                 "seen_at": now})
+    leg_key = "call_options" if res["direction"] == CE else "put_options"
+    bid = None
+    for row in chain_rows or []:
+        if _num(row.get("strike_price")) == a["contract"]["strike"]:
+            bid = _num(((row.get(leg_key) or {}).get("market_data") or {}).get("bid_price"))
+    bid = bid if bid and bid > 0 else None
+    entry = a["levels"]["premium"]["entry"]
+    pnl = round(bid - entry, 2) if bid is not None else None
+    res.update(contract=dict(a["contract"]), levels=copy.deepcopy(a["levels"]), entry_seen_at=a["seen_at"],
+               current_premium=bid, pnl=pnl,
+               pnl_pct=round(pnl / entry * 100.0, 2) if pnl is not None else None)
     return res
 
 
@@ -697,7 +760,14 @@ def compute_index_scalps(now: Optional[datetime] = None,
             try:
                 idx_df = _fetch_bars(index, futures=False)
                 fut_df = _fetch_bars(index, futures=True)
-                out[index] = evaluate_index(index, idx_df, fut_df, _chain_loader_for(index), now, settings)
+                load, seen = _chain_loader_for(index), []
+
+                def _capture(load=load, seen=seen):
+                    loaded = load()
+                    seen.extend(loaded[0])
+                    return loaded
+                res = evaluate_index(index, idx_df, fut_df, _capture, now, settings)
+                out[index] = anchor_entry(res, seen, now, _ENTRY_ANCHORS)
             except Exception:                                    # noqa: BLE001
                 logger.exception("[index_scalp] %s failed (non-fatal)", index)
                 out[index] = {"index": index, "status": "NO_SIGNAL", "reason": "Error -- see logs", "as_of": now}

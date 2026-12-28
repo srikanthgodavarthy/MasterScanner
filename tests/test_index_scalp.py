@@ -1,4 +1,5 @@
 """Index scalp lane (2026-12-22, review pass 2026-12-23)."""
+import copy
 import math
 from datetime import datetime, time, timedelta
 
@@ -500,3 +501,58 @@ def test_day_change_is_versus_previous_session_close():
     assert r["prev_close"] == pytest.approx(prev)
     assert r["day_chg_pct"] == pytest.approx(round((r["close"] / prev - 1) * 100, 2))
     assert r["day_chg_pct"] < 0
+
+
+# ── window anchor, CMP basis, delta gate, agreement, entry anchor ─
+def test_no_window_until_a_bar_closes_at_or_after_the_gate():
+    s = sc.ScalpSettings(max_extension_atr=99.0, min_bars=1)
+    td = _day(-20.0, 2)                                           # latest bar closes 09:25, clock 09:31
+    r = sc.evaluate_direction(_series(td), _series(td), _now(9, 31), s)
+    assert r["direction"] is None and "Waiting for the first completed bar" in r["blocked"]
+    assert r["since"] is None and r["time_stop"] is None and r["trend_since"] is not None
+    td3 = _day(-20.0, 3)                                          # 09:25 bar closes 09:30
+    q = sc.evaluate_direction(_series(td3), _series(td3), _close(td3), s)
+    assert q["since"] == td3.index[-1] and q["trend_since"] == r["trend_since"]
+
+
+@pytest.mark.parametrize("prev", [None, 0, -1, float("nan"), float("inf"), "x"])
+def test_day_change_rejects_invalid_prior_close(prev):
+    assert sc.day_change_pct(100.0, prev) is None
+
+
+def test_nan_prior_close_gives_none_and_blocked_reads_still_have_cmp():
+    td = _day(-4.0, 36)
+    s = _series(td)
+    s.loc[_history().index[-1], "close"] = float("nan")
+    r = sc.evaluate_direction(s, None, _close(td))
+    assert r["prev_close"] is None and r["day_chg_pct"] is None
+    stale = sc.evaluate_direction(_series(td), None, _close(td, 30))
+    assert "Stale" in stale["blocked"] and stale["close"] == float(td["close"].iloc[-1])
+
+
+def test_assumed_delta_cannot_qualify_a_trade():
+    c = dict(_contract(), delta=None, delta_known=False)
+    lv, why = sc.build_levels(sc.CE, 25500, 20.0, c, index="NIFTY")
+    assert lv is None and "No delta" in why
+
+
+def test_agreement_counts_votes_on_the_selected_side():
+    votes = {"a": 1, "b": 1, "c": 1, "d": -1}
+    assert sc.agreement(votes, sc.CE) == (3, sc.CE) and sc.agreement(votes, sc.PE) == (1, sc.PE)
+    assert sc.agreement(votes) == (3, sc.CE) and sc.agreement({"a": 1, "b": -1}) == (1, None)
+
+
+def test_entry_is_locked_for_the_window_and_marked_at_the_bid():
+    td = _day(-4.0, 36)
+    rows = _chain_for(td)
+    r = sc.evaluate_index("NIFTY", _series(td), _series(td), _loader(td=td), _close(td))
+    anchors: dict = {}
+    first = sc.anchor_entry(copy.deepcopy(r), rows, _close(td), anchors)
+    moved = copy.deepcopy(r)
+    moved["contract"]["strike"] += 100
+    moved["levels"]["premium"]["entry"] += 9
+    later = sc.anchor_entry(moved, rows, _close(td, 3), anchors)
+    assert later["contract"] == first["contract"] and later["levels"] == first["levels"]
+    assert later["entry_seen_at"] == _close(td)
+    assert later["pnl"] == round(later["current_premium"] - first["levels"]["premium"]["entry"], 2)
+    assert sc.anchor_entry(copy.deepcopy(r), [], _close(td), anchors)["pnl"] is None

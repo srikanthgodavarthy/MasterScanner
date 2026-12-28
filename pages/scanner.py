@@ -5980,11 +5980,13 @@ _FO_SCAN_REFRESH_SECS = 60  # [2026-07-25 ops fix] was 30 — matches the produc
 def _index_scalp_table_html(results: dict, as_of=None) -> str:
     """[2026-12-22, SG request; 2026-12-23 review; 2026-12-28 layout] Index Scalp table, laid out like the DORE
     Active Plans table: index price with its day change, strike + direction, distance to strike (OTM / ITM),
-    a confidence score, then premium entry / stop / targets as the headline numbers. Honesty rules from the
+    vote agreement, then premium entry / stop / targets as the headline numbers. Honesty rules from the
     review still hold: the premium stop and targets are delta-only ESTIMATES (marked in the header and tooltip),
     the exact rule-based INDEX levels sit under each one, entry is the observed ask, R:R is net of costs with the
     gross figure beneath. Pure: takes compute_index_scalps() output."""
-    from datetime import datetime as _dt
+    from datetime import datetime as _dt, timedelta
+
+    from utils.index_scalp import agreement
 
     def _px(v):
         return f"{float(v):,.0f}" if v is not None else "—"
@@ -6015,20 +6017,38 @@ def _index_scalp_table_html(results: dict, as_of=None) -> str:
     def _votes(votes):
         return " ".join(f"{vote_names.get(k, html.escape(k))}{arrow.get(v, '')}" for k, v in (votes or {}).items())
 
-    est = html.escape("Delta-only estimate: ignores gamma and theta, so the real premium at the index level will "
-                      "differ. The small line under it is the exact rule-based index level.")
+    est = html.escape("Delta-only indicative estimate; not an executable premium target")
+    dash = '<td style="color:var(--muted);">—</td>'
+
+    def _cmp(dr):
+        # one source for every row: the last completed bar
+        if dr.get("close") is None:
+            return dash
+        bar = dr.get("last_bar")
+        tip = f' title="Bar closed {bar + timedelta(minutes=5):%H:%M} IST"' if bar is not None else ""
+        return f'<td{tip}>{_px(dr["close"])}{_chg(dr.get("day_chg_pct"))}</td>'
+
+    def _agree(votes, direction):
+        if not votes:
+            return dash
+        n, side = agreement(votes, direction)
+        dot = "#3fb950" if n >= 4 else "#d29922" if n == 3 else "#8b949e"
+        lean = "" if direction else f' <span style="color:var(--muted);">{side or "split"}</span>'
+        return (f'<td style="white-space:nowrap;"><span style="color:{dot};">●</span> '
+                f'<span style="font-weight:700;">{n}/4</span>{lean}' + _sub(_votes(votes)) + "</td>")
     headers = [
         ("Index", ""),
-        ("CMP", "Last completed 5-minute close, and the change versus the previous session's close"),
-        ("Signal", "Strike and direction of the contract to buy (nearest expiry, delta near 0.55)"),
+        ("CMP / Day %", "Last completed 5-minute close, and its change on the previous session's last 5-minute close"),
+        ("Signal / Strike", "Strike and direction of the contract to buy (nearest expiry, delta near 0.55)"),
         ("To Strike", "Index points between the index and the strike, in the trade's direction (OTM), or how far "
                       "the strike is already in the money (ITM)"),
-        ("Confidence", "How many of the four votes agree: EMA9/21, price vs futures VWAP, opening-range break, "
-                       "price vs today's open. A signal needs 3 of 4."),
-        ("Entry (Ask)", "Observed ask at the last refresh -- a real quote, not an estimate. Below: delta and bid/ask spread"),
-        ("≈ Stop Loss", est), ("≈ Target 1", est), ("≈ Target 2", est),
-        ("R:R (Net)", "After slippage, half the spread on the exit and percentage charges; the gross figure (no "
-                      "friction) is underneath"),
+        ("Agreement", "Votes agreeing with the direction shown: EMA9/21, price vs futures VWAP, opening-range break, "
+                      "price vs today's open. A signal needs 3 agreeing and none against. Not a probability."),
+        ("Current Premium, Entry Ask", "Current: latest bid of the strike. Entry: the ask when this app first saw "
+                                       "this entry window (not your fill)"),
+        ("≈ SL", est), ("≈ T1", est), ("≈ T2", est),
+        ("P&L, Net R:R", "Current bid minus entry ask, per unit, before charges. Net R:R is as at entry, after "
+                         "slippage, half the spread on the exit and percentage charges"),
         ("Exit By", "Anchored to the start of the entry window: a refresh never moves it"),
     ]
     head = "".join((f'<th title="{html.escape(t)}" style="cursor:help;">{h}</th>' if t else f"<th>{h}</th>")
@@ -6044,22 +6064,19 @@ def _index_scalp_table_html(results: dict, as_of=None) -> str:
             continue
         dr = r.get("direction_read") or {}
         notes = list(dr.get("feed_notes") or [])
-        cmp_px = r.get("spot") if r.get("status") == "SIGNAL" else dr.get("close")
-        cmp_cell = (f'<td>{_px(cmp_px)}{_chg(dr.get("day_chg_pct"))}</td>' if cmp_px is not None
-                    else '<td style="color:var(--muted);">—</td>')
+        cmp_cell = _cmp(dr)
         if r.get("status") != "SIGNAL":
-            vtxt = _votes(dr.get("votes"))
-            ntxt = (_sub(html.escape(" · ".join(notes)))) if notes else ""
+            ntxt = _sub(html.escape(" · ".join(notes))) if notes else ""
             rows.append(
                 f'<tr class="ap-row">{name}{cmp_cell}'
-                f'<td colspan="{ncol - 2}"><span style="color:var(--muted);font-weight:700;">NO SIGNAL</span>'
-                f' &nbsp; <span style="color:var(--muted);">{html.escape(str(r.get("reason") or ""))}</span>'
-                f'{(" &nbsp;·&nbsp; " + vtxt) if vtxt else ""}{ntxt}</td></tr>')
+                f'<td style="min-width:200px;"><span style="color:var(--muted);font-weight:700;">No signal</span>'
+                f'{_sub(html.escape(str(r.get("reason") or "")))}{ntxt}</td>'
+                f'{dash}{_agree(dr.get("votes"), r.get("direction"))}{dash * 6}</tr>')
             continue
         c, lv, d = r["contract"], r["levels"], r["direction"]
         il, pr = lv["index"], lv["premium"]
         col = "#3fb950" if d == "CE" else "#f85149"
-        spot = float(r["spot"])
+        spot = float(dr["close"])
         dist = (c["strike"] - spot) if d == "CE" else (spot - c["strike"])
         if dist > 0:
             to_strike = (f'<span style="color:#d29922;white-space:nowrap;">{dist:,.0f} pts ({dist / spot * 100:.1f}%)</span>'
@@ -6067,17 +6084,11 @@ def _index_scalp_table_html(results: dict, as_of=None) -> str:
         else:
             to_strike = (f'<span style="color:#3fb950;white-space:nowrap;">{-dist:,.0f} pts ({-dist / spot * 100:.1f}%)</span>'
                          + _sub("ITM"))
-        n_agree = abs(int(r.get("score") or 0))
-        dot = "#3fb950" if n_agree >= 4 else "#d29922"
-        conf = (f'<span style="color:{dot};">●</span> <span style="font-weight:700;">{n_agree}/4</span>'
-                + _sub(_votes(r.get("votes"))))
         row_notes = list(notes)
         if r.get("expiry_day"):
             row_notes.insert(0, "⚠ expiry day: extreme gamma/theta")
         if pr.get("loss_capped"):
             row_notes.append("stop capped at 35% of premium")
-        if not pr.get("delta_known"):
-            row_notes.append("delta estimated")
         dte = r.get("dte")
         dte_txt = f" ({dte}d)" if dte is not None else ""
         sig = ('<span style="font-weight:700;">' + f"{c['strike']:g}" + '</span> '
@@ -6091,17 +6102,27 @@ def _index_scalp_table_html(results: dict, as_of=None) -> str:
                    + _sub(f"from {r['since']:%H:%M} · {int(r.get('age_bars') or 0)} bars"
                           + (f" · trend {trend:%H:%M}" if rearmed else "")))
         spread_txt = f"{spread:.1f}%" if spread is not None else "—"
-        entry_sub = _sub("Δ " + f"{pr['delta_used']:.2f}" + " · sprd " + spread_txt)
-        stop_c = _money(pr["stop_est"], 1) + _sub("idx " + _px(il["stop"]))
-        t1_c = _money(pr["t1_est"], 1) + _sub("idx " + _px(il["t1"]))
-        t2_c = _money(pr["t2_est"], 1) + _sub("idx " + _px(il["t2"]))
-        rr_c = f"{lv['rr_net']:.2f}" + _sub("gross " + f"{lv['rr_gross']:.2f}")
+        seen = r.get("entry_seen_at")
+        entry_sub = (_sub(f"Ask {_money(pr['entry'])}" + (f" · seen {seen:%H:%M}" if seen else ""))
+                     + _sub("Δ " + f"{pr['delta_used']:.2f}" + " · sprd " + spread_txt))
+
+        def _est(key, level):
+            return "≈ " + _money(pr[key], 1) + _sub("INDEX " + _px(il[level]))
+        stop_c, t1_c, t2_c = _est("stop_est", "stop"), _est("t1_est", "t1"), _est("t2_est", "t2")
+        pnl = r.get("pnl")
+        if pnl is None:
+            pnl_c = "—"
+        else:
+            pc = "#3fb950" if pnl > 0 else "#f85149" if pnl < 0 else "#8b949e"
+            sg = "+" if pnl > 0 else "-" if pnl < 0 else ""
+            pnl_c = f'<span style="color:{pc};">{sg}₹{abs(pnl):,.2f} ({sg}{abs(r["pnl_pct"]):.2f}%)</span>'
+        rr_c = pnl_c + _sub(f"Net R:R {lv['rr_net']:.2f} · gross {lv['rr_gross']:.2f}")
         rows.append(
             f'<tr class="ap-row">{name}{cmp_cell}'
             f'<td style="white-space:nowrap;">{sig}</td>'
             f'<td>{to_strike}</td>'
-            f'<td style="white-space:nowrap;">{conf}</td>'
-            f'<td style="font-weight:700;">{_money(pr["entry"])}{entry_sub}</td>'
+            f'{_agree(r.get("votes"), d)}'
+            f'<td style="font-weight:700;white-space:nowrap;">{_money(r.get("current_premium"))}{entry_sub}</td>'
             f'<td style="color:#f85149;font-weight:700;white-space:nowrap;" title="{est}">{stop_c}</td>'
             f'<td style="color:#3fb950;font-weight:700;white-space:nowrap;" title="{est}">{t1_c}</td>'
             f'<td style="color:#3fb950;font-weight:700;white-space:nowrap;" title="{est}">{t2_c}</td>'
@@ -6113,11 +6134,12 @@ def _index_scalp_table_html(results: dict, as_of=None) -> str:
         any_sig = any((x or {}).get("status") == "SIGNAL" for x in (results or {}).values())
         lot_note = (" Net R:R excludes flat brokerage until a lot size is set in ScalpSettings." if any_sig else "")
         foot = (f'<div style="font-size:11px;color:var(--muted);margin-top:4px;line-height:1.5;">'
-                f'<b>≈</b> premium stop / targets are delta-only estimates (no gamma or theta); the <b>idx</b> line under '
-                f'each is the exact rule: stop 1.0× / T1 1.5× / T2 3.0× of 5-minute ATR. Exit at the time stop if '
-                f'neither is hit.{lot_note}<br>'
-                f'Updated {as_of:%H:%M:%S} IST · refreshes every {_FO_SCAN_REFRESH_SECS}s · completed 5-minute bars '
-                f'only · not backtested — see scripts/replay_index_scalp.py.</div>')
+                f'<b>≈</b> premium stop / targets are delta-only estimates (no gamma or theta); the <b>INDEX</b> line '
+                f'under each is the exact rule: stop 1.0× / T1 1.5× / T2 3.0× of 5-minute ATR. Entry and levels are '
+                f'locked when first seen (reset if the app restarts). Exit at the time stop if neither is hit.'
+                f'{lot_note}<br>'
+                f'Updated {as_of:%H:%M:%S} IST · refreshes every {_FO_SCAN_REFRESH_SECS}s · CMP and signals: '
+                f'completed 5-minute bars only · not backtested — see scripts/replay_index_scalp.py.</div>')
     return ('<div style="overflow-x:auto;">'
             f'<table class="ap-table"><thead><tr>{head}</tr></thead><tbody>{"".join(rows)}</tbody></table></div>{foot}')
 

@@ -27,8 +27,8 @@ def _heads(html_):
 def test_columns_follow_the_dore_layout():
     r, now = _signal()
     h = scanner._index_scalp_table_html({"NIFTY": r}, now)
-    assert _heads(h) == ["Index", "CMP", "Signal", "To Strike", "Confidence", "Entry (Ask)", "≈ Stop Loss",
-                         "≈ Target 1", "≈ Target 2", "R:R (Net)", "Exit By"]
+    assert _heads(h) == ["Index", "CMP / Day %", "Signal / Strike", "To Strike", "Agreement",
+                         "Current Premium, Entry Ask", "≈ SL", "≈ T1", "≈ T2", "P&L, Net R:R", "Exit By"]
 
 
 def test_strike_and_direction_share_one_cell_with_expiry_and_notes():
@@ -59,7 +59,7 @@ def test_to_strike_distance_and_otm_itm_in_the_trades_direction():
         assert re.search(r"\b10[0-1] pts", cell)
 
 
-def test_confidence_cell_shows_agreement_out_of_four_with_the_four_votes():
+def test_agreement_cell_shows_agreement_out_of_four_with_the_four_votes():
     r, now = _signal()
     cell = _cells(scanner._index_scalp_table_html({"NIFTY": r}, now))[4]
     assert re.search(r"[34]/4", cell) and all(k in cell for k in ("EMA", "VWAP", "ORB", "OPEN"))
@@ -72,9 +72,9 @@ def test_premium_levels_headline_with_exact_index_level_underneath_and_gross_und
     pr, il = r["levels"]["premium"], r["levels"]["index"]
     assert f"₹{pr['entry']:,.2f}" in c[5] and "Δ" in c[5] and "sprd" in c[5]          # observed ask first
     for cell, key in ((c[6], "stop"), (c[7], "t1"), (c[8], "t2")):
-        assert f"idx {il[key]:,.0f}" in cell and "₹" in cell                           # exact index level under it
+        assert f"INDEX {il[key]:,.0f}" in cell and "≈ ₹" in cell                           # exact index level under it
     assert f"{r['levels']['rr_net']:.2f}" in c[9] and "gross" in c[9]
-    assert h.count("idx ") == 3 and "≈" in "".join(_heads(h))                          # estimates marked in the header
+    assert h.count("INDEX ") == 3 and "≈" in "".join(_heads(h))                          # estimates marked in the header
 
 
 def test_costs_caveat_appears_once_in_the_footer_not_on_every_row():
@@ -99,7 +99,7 @@ def test_no_signal_row_shows_price_reason_votes_and_feed_notes():
     s = _series(td)
     q = sc.evaluate_index("BANKNIFTY", s, None, lambda: (_chain(), "2026-12-24", 2), _after(td))
     h = scanner._index_scalp_table_html({"BANKNIFTY": q}, _after(td))
-    assert "NO SIGNAL" in h and "No agreement" in h and "futures feed unavailable" in h
+    assert "No signal" in h and "No agreement" in h and "futures feed unavailable" in h
     assert f"{q['direction_read']['close']:,.0f}" in h                       # CMP still shown without a signal
     assert "SENSEX" in h and "No read this refresh" in h and "NIFTY" in h
 
@@ -119,3 +119,26 @@ def test_panel_is_inert_when_market_closed(monkeypatch):
         raise AssertionError("must not fetch while the market is closed")
     monkeypatch.setattr(sc, "cached_index_scalps", boom)
     scanner._index_scalp_panel()
+
+
+def test_cmp_comes_from_the_completed_bar_on_every_row():
+    r, now = _signal()
+    r["spot"] = 1.0                                   # must not be what the table shows
+    c = _cells(scanner._index_scalp_table_html({"NIFTY": r}, now))
+    assert c[1].startswith(f"{r['direction_read']['close']:,.0f}")
+
+
+def test_no_signal_row_keeps_all_columns():
+    td = _day(0.0, 30, noise=10.0)
+    q = sc.evaluate_index("NIFTY", _series(td), None, lambda: (_chain(), "2026-12-24", 2), _after(td))
+    h = scanner._index_scalp_table_html({"NIFTY": q}, _after(td))
+    row = h.split("<tbody>")[1].split("</tr>")[0]
+    assert len(_cells(row)) == 11 and "/4" in _cells(row)[4]
+
+
+def test_pnl_cell_and_tooltip():
+    r, now = _signal()
+    sc.anchor_entry(r, _chain_for(_day(-4.0, 36)), now, {})
+    h = scanner._index_scalp_table_html({"NIFTY": r}, now)
+    assert "Delta-only indicative estimate; not an executable premium target" in h
+    assert f"{r['pnl_pct']:.2f}".lstrip("-") in _cells(h)[9] and f"seen {now:%H:%M}" in _cells(h)[5]
