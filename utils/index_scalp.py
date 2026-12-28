@@ -802,13 +802,15 @@ def _chain_loader_for(index: str) -> Callable[[], tuple]:
 
 
 def compute_index_scalps(now: Optional[datetime] = None,
-                         settings: ScalpSettings = DEFAULT_SETTINGS) -> dict:
+                         settings: ScalpSettings = DEFAULT_SETTINGS, store=None) -> dict:
     """{index: result}. One failing index never affects the others. Upstox calls run at CRITICAL priority.
     Calls per refresh: 2 per index (today's index and futures bars) + 1 chain per index that has a live
     direction (expiry and warm-up history are cached) = at most 9; <= ~6 in a quiet market."""
     from utils.time_utils import now_ist
     from utils.upstox_budget import critical
     now = now or now_ist().replace(tzinfo=None)
+    from utils import index_scalp_persistence as persist
+    store = store if store is not None else persist.default_store()
     out: dict = {}
     with critical():
         for index in settings.indices:
@@ -822,6 +824,13 @@ def compute_index_scalps(now: Optional[datetime] = None,
                     seen.extend(loaded[0])
                     return loaded
                 res = evaluate_index(index, idx_df, fut_df, _capture, now, settings)
+                if store is not None:
+                    try:
+                        out[index] = persist.sync_index(index, res, idx_df, seen, load, now, store)
+                        continue
+                    except Exception:                           # noqa: BLE001 -- e.g. table not created
+                        logger.exception("[index_scalp] %s persistence failed", index)
+                        res["persistence_error"] = True
                 out[index] = anchor_entry(res, seen, now, _ENTRY_ANCHORS)
             except Exception:                                    # noqa: BLE001
                 logger.exception("[index_scalp] %s failed (non-fatal)", index)

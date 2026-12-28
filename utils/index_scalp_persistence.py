@@ -1,0 +1,188 @@
+"""utils/index_scalp_persistence.py -- trade-plan persistence for the Index Scalp lane, following DORE Options.
+
+* The first sighting of an entry window locks strike, entry ask and levels (one row per index / direction /
+  window / expiry). One OPEN plan per index and direction.
+* Exits follow the INDEX levels on completed 5-minute bars: stop, T2 or the time stop close a plan; T1 is a
+  sticky milestone, not an exit (as in DORE). A bar touching stop and target counts as the stop. The bar forming
+  when the plan was first seen is included, which can count up to 5 minutes of movement before entry.
+* Premiums are bids observed by the app, not fills. An exit found more than 10 minutes late has no exit bid.
+* Table: INDEX_SCALP_SCHEMA_SQL (run once on Neon). Without it the lane still works, without persistence.
+"""
+from __future__ import annotations
+
+import logging
+from datetime import datetime, timedelta
+from typing import Optional
+
+import pandas as pd
+
+from utils import db
+
+logger = logging.getLogger(__name__)
+
+TABLE = "index_scalp_plans"
+INDEX_SCALP_SCHEMA_SQL = """
+-- Index Scalp trade plans (timestamps are naive IST)
+CREATE TABLE IF NOT EXISTS index_scalp_plans (
+    plan_id        text PRIMARY KEY,
+    index_name     text NOT NULL,
+    direction      text NOT NULL,
+    expiry         text,
+    window_since   timestamp NOT NULL,
+    time_stop      timestamp NOT NULL,
+    seen_at        timestamp NOT NULL,
+    contract       jsonb NOT NULL,
+    levels         jsonb NOT NULL,
+    status         text NOT NULL DEFAULT 'OPEN',
+    t1_hit_at      timestamp,
+    last_premium   numeric,
+    closed_at      timestamp,
+    closed_reason  text,
+    exit_premium   numeric,
+    result_r       numeric
+);
+CREATE INDEX IF NOT EXISTS index_scalp_plans_status ON index_scalp_plans (status, seen_at DESC);
+"""
+_BAR = timedelta(minutes=5)
+_NUMERIC = ("last_premium", "exit_premium", "result_r")
+
+
+class DbStore:
+    def _rows(self, query, params=()):
+        rows = db.fetch_all(query, params)
+        for r in rows:
+            for k in _NUMERIC:
+                if r.get(k) is not None:
+                    r[k] = float(r[k])
+        return rows
+
+    def load_open(self) -> list:
+        return self._rows(f"SELECT * FROM {TABLE} WHERE status = 'OPEN' ORDER BY seen_at")
+
+    def load_closed(self, limit: int = 30) -> list:
+        return self._rows(f"SELECT * FROM {TABLE} WHERE status = 'CLOSED' ORDER BY closed_at DESC LIMIT %s", (limit,))
+
+    def get(self, plan_id: str) -> Optional[dict]:
+        rows = self._rows(f"SELECT * FROM {TABLE} WHERE plan_id = %s", (plan_id,))
+        return rows[0] if rows else None
+
+    def mint(self, row: dict) -> None:
+        """Insert once: a second process or a later tick never overwrites the locked entry."""
+        from psycopg2.extras import Json
+        values = [Json(db.json_safe(v)) if isinstance(v, dict) else v for v in row.values()]
+        db.execute(f"INSERT INTO {TABLE} ({', '.join(row)}) VALUES ({', '.join(['%s'] * len(row))}) "
+                   f"ON CONFLICT (plan_id) DO NOTHING", values)
+
+    def update(self, plan_id: str, fields: dict) -> None:
+        """Only OPEN plans change, so a closed outcome is final."""
+        sets = ", ".join(f"{k} = %s" for k in fields)
+        db.execute(f"UPDATE {TABLE} SET {sets} WHERE plan_id = %s AND status = 'OPEN'",
+                   [*fields.values(), plan_id])
+
+
+def default_store() -> Optional[DbStore]:
+    return DbStore() if db.is_available() else None
+
+
+def plan_id(index: str, direction: str, since, expiry) -> str:
+    return f"{index}|{direction}|{since:%Y%m%d%H%M}|{expiry}"
+
+
+def bid_for(chain_rows: list, strike: float, direction: str) -> Optional[float]:
+    leg = "call_options" if direction == "CE" else "put_options"
+    for row in chain_rows or []:
+        try:
+            if float(row.get("strike_price")) == float(strike):
+                bid = float(((row.get(leg) or {}).get("market_data") or {}).get("bid_price"))
+                return bid if bid > 0 else None
+        except (TypeError, ValueError):
+            continue
+    return None
+
+
+def advance(plan: dict, bars: pd.DataFrame, now: datetime) -> dict:
+    """Changes to an OPEN plan given the index bars completed by `now`. Recomputed from the entry each time, so a
+    missed refresh or a restart cannot skip a stop or target."""
+    start = pd.Timestamp(plan["seen_at"]).floor("5min")
+    deadline = pd.Timestamp(plan["time_stop"])
+    lv = plan["levels"]["index"]
+    ce = plan["direction"] == "CE"
+    if bars is None or bars.empty:
+        sel = pd.DataFrame()
+    else:
+        sel = bars[(bars.index >= start) & (bars.index < deadline) & (bars.index + _BAR <= now)].sort_index()
+
+    def closed(reason, index_px, at):
+        r = None
+        if index_px is not None and lv.get("stop_pts"):
+            r = round((index_px - lv["ref"]) * (1 if ce else -1) / lv["stop_pts"], 2)
+        return {"status": "CLOSED", "closed_reason": reason, "closed_at": pd.Timestamp(at).to_pydatetime(),
+                "t1_hit_at": t1, "result_r": r}
+
+    t1 = plan.get("t1_hit_at")
+    for ts, b in sel.iterrows():
+        hi, lo, end = float(b["high"]), float(b["low"]), (ts + _BAR).to_pydatetime()
+        if (lo <= lv["stop"]) if ce else (hi >= lv["stop"]):
+            return closed("SL", lv["stop"], end)
+        if t1 is None and ((hi >= lv["t1"]) if ce else (lo <= lv["t1"])):
+            t1 = end
+        if (hi >= lv["t2"]) if ce else (lo <= lv["t2"]):
+            return closed("T2", lv["t2"], end)
+    if now >= deadline:
+        complete = not sel.empty and sel.index[-1] + _BAR >= deadline
+        stale = now >= deadline + timedelta(minutes=30) and (not sel.empty or now.date() > deadline.date())
+        if complete or stale:
+            return closed("TIME", float(sel["close"].iloc[-1]) if not sel.empty else None, deadline)
+    return {"t1_hit_at": t1}
+
+
+def sync_index(index: str, res: dict, bars: pd.DataFrame, chain_rows: list, load_chain, now: datetime,
+               store) -> dict:
+    """Advance this index's open plans, then reconcile the fresh signal with what is stored."""
+    from utils.index_scalp import anchor_entry
+
+    still_open = []
+    for plan in [p for p in store.load_open() if p["index_name"] == index]:
+        if not chain_rows:
+            try:
+                chain_rows = load_chain()[0]
+            except Exception:                                   # noqa: BLE001 -- exits do not need the chain
+                logger.warning("[index_scalp] %s chain unavailable for open plan", index)
+        change = advance(plan, bars, now)
+        same_expiry = not res.get("expiry") or res["expiry"] == plan["expiry"]
+        bid = bid_for(chain_rows, plan["contract"]["strike"], plan["direction"]) if same_expiry else None
+        if change.get("status") == "CLOSED":
+            prompt = now - change["closed_at"] <= timedelta(minutes=10)
+            change["exit_premium"] = bid if prompt else None
+        else:
+            still_open.append(plan)
+        if bid is not None:
+            change["last_premium"] = bid
+        store.update(plan["plan_id"], change)
+
+    if res.get("status") != "SIGNAL":
+        return res
+    pid = plan_id(index, res["direction"], res["since"], res.get("expiry"))
+    stored = store.get(pid)
+    if stored and stored["status"] == "CLOSED":
+        res.update(status="NO_SIGNAL", reason=(f"This window's trade already closed ({stored['closed_reason']} "
+                                               f"at {stored['closed_at']:%H:%M})"))
+        return res
+    other = next((p for p in still_open if p["direction"] == res["direction"] and p["plan_id"] != pid), None)
+    if other and not stored:
+        res.update(status="NO_SIGNAL", reason=(f"A {other['direction']} trade from {other['seen_at']:%H:%M} is "
+                                               f"still open (see Open Scalp Trades)"))
+        return res
+    anchors = {}
+    if stored:
+        anchors[(index, res["since"], res["direction"], res.get("expiry"))] = {
+            "contract": stored["contract"], "levels": stored["levels"], "seen_at": stored["seen_at"]}
+    anchor_entry(res, chain_rows, now, anchors)
+    if not stored:
+        store.mint({
+            "plan_id": pid, "index_name": index, "direction": res["direction"], "expiry": res.get("expiry"),
+            "window_since": pd.Timestamp(res["since"]).to_pydatetime(),
+            "time_stop": pd.Timestamp(res["time_stop"]).to_pydatetime(), "seen_at": now,
+            "contract": res["contract"], "levels": res["levels"], "last_premium": res.get("current_premium"),
+        })
+    return res

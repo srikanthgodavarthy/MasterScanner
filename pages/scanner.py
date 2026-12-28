@@ -6139,12 +6139,69 @@ def _index_scalp_table_html(results: dict, as_of=None) -> str:
         foot = (f'<div style="font-size:11px;color:var(--muted);margin-top:4px;line-height:1.5;">'
                 f'<b>≈</b> premium stop / targets are delta-only estimates (no gamma or theta); the <b>INDEX</b> line '
                 f'under each is the exact rule: stop 1.0× / T1 1.5× / T2 3.0× of 5-minute ATR, targets capped at an unfilled opposing FVG. Entry and levels are '
-                f'locked when first seen (reset if the app restarts). Exit at the time stop if neither is hit.'
+                f'locked when first seen. Exit at the time stop if neither is hit.'
                 f'{lot_note}<br>'
                 f'Updated {as_of:%H:%M:%S} IST · refreshes every {_FO_SCAN_REFRESH_SECS}s · CMP and signals: '
                 f'completed 5-minute bars only · not backtested — see scripts/replay_index_scalp.py.</div>')
     return ('<div style="overflow-x:auto;">'
             f'<table class="ap-table"><thead><tr>{head}</tr></thead><tbody>{"".join(rows)}</tbody></table></div>{foot}')
+
+
+def _index_scalp_plans_html(plans: list, closed: bool) -> str:
+    """Open (closed=False) or recently closed Index Scalp plans."""
+    def m(v):
+        return f"₹{float(v):,.2f}" if v is not None else "—"
+
+    heads = (["Index", "Signal / Strike", "Seen", "Entry Ask", "Exit Bid", "P&L", "Closed", "Reason", "Index R"]
+             if closed else
+             ["Index", "Signal / Strike", "Seen", "Entry Ask", "Current Bid", "P&L", "≈ SL", "≈ T1", "≈ T2", "Exit By"])
+    rows = []
+    for p in plans:
+        pr, il = p["levels"]["premium"], p["levels"]["index"]
+        entry = pr["entry"]
+        px = p.get("exit_premium") if closed else p.get("last_premium")
+        pnl = "—"
+        if px is not None:
+            d = px - entry
+            col = "#3fb950" if d > 0 else "#f85149" if d < 0 else "#8b949e"
+            pnl = f'<span style="color:{col};">{d:+,.2f} ({d / entry * 100:+.2f}%)</span>'
+        cells = [html.escape(p["index_name"]), f"{p['contract']['strike']:g} {p['direction']}",
+                 f"{p['seen_at']:%d %b %H:%M}", m(entry), m(px), pnl]
+        if closed:
+            r = p.get("result_r")
+            reason = p["closed_reason"] + (" (T1 hit)" if p.get("t1_hit_at") and p["closed_reason"] != "T2" else "")
+            cells += [f"{p['closed_at']:%H:%M}", html.escape(reason), f"{r:+.2f}R" if r is not None else "—"]
+        else:
+            for key, level in (("stop_est", "stop"), ("t1_est", "t1"), ("t2_est", "t2")):
+                hit = " ✓" if level == "t1" and p.get("t1_hit_at") else ""
+                cells.append(f'≈ {m(pr[key])}<div style="font-size:11px;color:var(--muted);">'
+                             f'INDEX {il[level]:,.0f}{hit}</div>')
+            cells.append(f"{p['time_stop']:%H:%M}")
+        rows.append('<tr class="ap-row">' + "".join(f"<td>{c}</td>" for c in cells) + "</tr>")
+    head = "".join(f"<th>{h}</th>" for h in heads)
+    body = "".join(rows) or f'<tr class="ap-row"><td colspan="{len(heads)}">None</td></tr>'
+    return (f'<div style="overflow-x:auto;"><table class="ap-table"><thead><tr>{head}</tr></thead>'
+            f'<tbody>{body}</tbody></table></div>')
+
+
+def _index_scalp_history():
+    """Persisted plans. Database reads only, so it also shows when the market is closed."""
+    try:
+        from utils.index_scalp_persistence import default_store
+        store = default_store()
+        if store is None:
+            st.caption("Scalp trade persistence is off (no database configured).")
+            return
+        open_plans = store.load_open()
+        if open_plans:
+            st.markdown("**Open Scalp Trades**")
+            st.markdown(_index_scalp_plans_html(open_plans, closed=False), unsafe_allow_html=True)
+        with st.expander("🗂️ Recently Closed Scalp Trades — SL · T2 · Time", expanded=False):
+            st.markdown(_index_scalp_plans_html(store.load_closed(30), closed=True), unsafe_allow_html=True)
+    except Exception:
+        logger.exception("[scanner] Index Scalp history failed (non-fatal)")
+        st.caption("Scalp trade persistence is unavailable. If this is the first run, create the "
+                   "index_scalp_plans table (INDEX_SCALP_SCHEMA_SQL in utils/index_scalp_persistence.py).")
 
 
 def _index_scalp_panel():
@@ -6156,10 +6213,12 @@ def _index_scalp_panel():
         st.markdown("#### ⚡ Index Scalp — NIFTY · BANKNIFTY · SENSEX")
         if not (is_trading_day(ist_today()) and is_market_hours_ist()):
             st.caption("Market closed — intraday scalp signals run 09:30–14:45 IST on trading days.")
+            _index_scalp_history()
             return
         from utils.index_scalp import cached_index_scalps
         results = cached_index_scalps()
         st.markdown(_index_scalp_table_html(results, now_ist()), unsafe_allow_html=True)
+        _index_scalp_history()
     except Exception:
         logger.exception("[scanner] Index Scalp panel failed to render (non-fatal)")
         st.caption("Index Scalp is unavailable this refresh (details are in the log).")

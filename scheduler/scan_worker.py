@@ -486,6 +486,23 @@ def _index_dore_payload(raw: dict):
     return raw, sum(1 for v in (raw or {}).values() if v)
 
 
+# ── Index Scalp — every 60s in market hours ──────────────────────────
+# Tracks open scalp plans (exits, P&L) without a browser open. Uses the
+# panel's 60s cache, so one process never computes twice in a minute.
+def _index_scalp_compute():
+    from utils.nse_calendar import ist_today, is_trading_day
+    from utils.time_utils import is_market_hours_ist
+    if not (is_trading_day(ist_today()) and is_market_hours_ist()):
+        return {}
+    from utils.index_scalp import cached_index_scalps
+    return cached_index_scalps()
+
+
+def _index_scalp_payload(raw: dict):
+    status = {k: v.get("status") for k, v in (raw or {}).items()}
+    return {"status": status}, len(status)
+
+
 # JOBS covers only the single-call jobs that run through the generic
 # _run_loop. live_scanner is intentionally NOT here — it runs via
 # _run_live_scanner_loop on its own dedicated thread (see main() and
@@ -522,6 +539,7 @@ JOBS = [
     # to "dore_technical_plans" (produced once per live_scanner cycle,
     # not by this job) and refreshes only market-dependent fields.
     ("dore_live_state",     "dore_live_state",     60,  _dore_live_state_compute,     _dore_live_state_payload),
+    ("index_scalp",         "index_scalp",         60,  _index_scalp_compute,         _index_scalp_payload),
     # ("index_dore",          "index_dore",          60,  _index_dore_compute,          _index_dore_payload),
 ]
 
