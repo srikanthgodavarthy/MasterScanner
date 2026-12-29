@@ -87,7 +87,7 @@ def test_ranking_never_moves_to_grade_d_and_needs_an_edge():
 
 def test_dore_plan_carries_analytics_and_ranking_can_be_switched_off():
     off, on = _plan(DoreOptionsSettings()), _plan(DoreOptionsSettings(enable_greek_strike_ranking=True))
-    assert off.analytics["ranked_from"] is None and off.analytics["shadow_strike"]
+    assert off.analytics["ranked_from"] is None and off.analytics["baseline_strike"]
     assert not any("P(target first)" in r for r in off.reasons)
     assert 0 <= on.analytics["p_target"] <= 1 and on.analytics["exec_grade"] in "ABCD"
     assert any("Model (uncalibrated)" in r for r in on.reasons)
@@ -101,13 +101,14 @@ def test_on_demand_row_and_portfolio():
             "live_delta": 0.5, "live_theta": -10.0, "live_vega": 8.0}
     row = live.analyse_plan(plan, sp, 25000.0, far["strike_premiums"], far["expiry"], now, 75)
     assert row["Exec"] in "ABCD" and row["Term"] and "Best spread" in row
-    book = live.portfolio([plan], [], {"NIFTY": 25000.0}, {"NIFTY": 75})
+    book = live.portfolio([dict(plan, contract_key="k")], [], {"NIFTY": 25000.0}, {"NIFTY": 75}, {"k": 75})
     assert book["delta_rs_per_1pct_nifty"] == 0.5 * 75 * 25000 * 0.01 and book["theta_rs_per_day"] == -750
 
 
 def test_fill_accounting_is_fifo_net_of_charges():
     t = datetime(2026, 12, 21, 10)
-    f = lambda side, qty, price, m: {"side": side, "qty": qty, "price": price, "filled_at": t + timedelta(minutes=m)}
+    f = lambda side, qty, price, m: {"side": side, "qty": qty, "price": price, "order_id": f"o{m}",
+                                   "filled_at": t + timedelta(minutes=m)}
     acc = pa.account([f("BUY", 75, 100, 0), f("BUY", 75, 110, 1), f("SELL", 100, 120, 2)], bid=115)
     assert acc["open_qty"] == 50 and acc["avg_price"] == 110 and acc["realised_gross"] == 75 * 20 + 25 * 10
     assert acc["realised_net"] < acc["realised_gross"] and acc["unrealised_net"] < 250
@@ -123,7 +124,7 @@ def test_filled_size_drives_portfolio_greeks():
 
 def test_validation_metrics():
     assert ov.forecast_error([{"predicted": 110, "delta_only": 80, "observed": 100}])["predicted"]["bias_pct"] == 10
-    plan = {"levels": {"analytics": {"p_t1": 0.6}}, "t1_hit_at": None, "result_r": -1}
-    out = ov.calibration([plan])
-    assert out["brier"] == 0.36 and out["status"].startswith("insufficient")
+    out = ov.calibration([{"payload": {"p_t1": 0.6}, "outcome": {"t1_hit": False}},
+                          {"payload": {"p_t1": 0.6}, "outcome": None}])
+    assert out["n"] == 1 and out["brier"] == 0.36 and out["status"].startswith("insufficient")
     assert ov.compare([(1, 2), (3, 0)])["alternative_won_pct"] == 50

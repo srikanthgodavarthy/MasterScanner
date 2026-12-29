@@ -5,7 +5,7 @@ minimum sample report "insufficient data"; nothing is activated automatically.""
 from __future__ import annotations
 
 import logging
-from datetime import datetime
+from datetime import date, datetime, time, timedelta
 
 from utils import db
 from utils import option_analytics as oa
@@ -21,6 +21,8 @@ CREATE TABLE IF NOT EXISTS option_validation_log (
     payload  jsonb NOT NULL,
     PRIMARY KEY (kind, key)
 );
+ALTER TABLE option_validation_log ADD COLUMN IF NOT EXISTS outcome jsonb;
+ALTER TABLE option_validation_log ADD COLUMN IF NOT EXISTS completed_at timestamp;
 """
 
 
@@ -33,6 +35,29 @@ def log(kind: str, key: str, at: datetime, payload: dict) -> None:
                        "ON CONFLICT (kind, key) DO NOTHING", (kind, key, at, Json(db.json_safe(payload))))
     except Exception:                                           # noqa: BLE001
         logger.warning("[option_validation] %s not logged", kind, exc_info=True)
+
+
+def complete(kind: str, key: str, at: datetime, outcome: dict) -> None:
+    """Attach the observed outcome to a pending prediction. A completed record never changes. Fail-soft."""
+    try:
+        if db.is_available():
+            from psycopg2.extras import Json
+            db.execute("UPDATE option_validation_log SET outcome = %s, completed_at = %s "
+                       "WHERE kind = %s AND key = %s AND completed_at IS NULL",
+                       (Json(db.json_safe(outcome)), at, kind, key))
+    except Exception:                                           # noqa: BLE001
+        logger.warning("[option_validation] %s outcome not stored", kind, exc_info=True)
+
+
+def records(kind: str) -> list:
+    return db.fetch_all("SELECT key, at, payload, outcome, completed_at FROM option_validation_log "
+                        "WHERE kind = %s ORDER BY at", (kind,))
+
+
+def status_counts(rows: list) -> dict:
+    done = sum(1 for r in rows if r.get("completed_at"))
+    return {"pending": len(rows) - done, "completed": done,
+            "unavailable": sum(1 for r in rows if (r.get("outcome") or {}).get("unavailable"))}
 
 
 def scalp_forecast(plan: dict, spot: float, bid: float, now: datetime):
@@ -51,15 +76,61 @@ def scalp_forecast(plan: dict, spot: float, bid: float, now: datetime):
             "elapsed_min": round(elapsed * oa.YEAR_MIN, 1)}
 
 
+def reconcile_dore(now: datetime, price_fn, hold_sessions: int = 2) -> dict:
+    """Complete DORE picks whose holding period has ended. price_fn(symbol, leg, strike, expiry, day) -> close or
+    None. Baseline and ranked strikes are each priced on their own. Unpriceable after expiry = "unavailable"."""
+    from utils.nse_calendar import is_trading_day
+    for r in [r for r in records("dore_pick") if not r.get("completed_at")]:
+        p, day, left = r["payload"], r["at"].date(), int(hold_sessions)
+        expiry = date.fromisoformat(str(p["expiry"])[:10])
+        while left and day < expiry:
+            day += timedelta(days=1)
+            left -= is_trading_day(day)
+        if day > now.date() or (day == now.date() and now.time() < time(15, 30)):
+            continue
+
+        def price(strike):
+            return price_fn(p["symbol"], p["direction"], strike, p["expiry"], day)
+
+        def ret(value, debit):
+            return None if value is None or not debit else round((value / debit - 1) * 100, 2)
+
+        base, ranked = p["baseline"], p["ranked"]
+        base_px = price(base["strike"])
+        if base_px is None:
+            if now.date() > expiry:
+                complete("dore_pick", r["key"], now, {"unavailable": True})
+            continue
+        differs = ranked["strike"] != base["strike"]
+        ranked_px = price(ranked["strike"]) if differs else base_px
+        if ranked_px is None:
+            if now.date() > expiry:
+                complete("dore_pick", r["key"], now, {"unavailable": True})
+            continue
+        spread, spread_ret = p.get("spread"), None
+        if spread:
+            long_px, short_px = price(spread["long_strike"]), price(spread["short_strike"])
+            if long_px is not None and short_px is not None:
+                spread_ret = ret(long_px - short_px, spread["debit"])
+        complete("dore_pick", r["key"], now, {
+            "as_of": day.isoformat(), "baseline_return_pct": ret(base_px, base["debit"]),
+            "ranked_return_pct": ret(ranked_px, ranked["debit"]), "differs": differs, "spread_return_pct": spread_ret,
+            # spread is built on the ACTUAL strike, so it is compared with that single option
+            "single_for_spread_pct": ret(price(spread["long_strike"]), p["actual"]["debit"]) if spread else None})
+    return status_counts(records("dore_pick"))
+
+
 def log_dore_shadow(plan, now: datetime) -> None:
-    """One record per symbol / direction / day: current pick, ranked pick and spread, at executable prices."""
+    """One record per symbol / direction / day: engine's own pick, ranked pick and actual, at executable prices."""
     an = getattr(plan, "analytics", None)
     if an:
         log("dore_pick", f"{plan.symbol}|{plan.direction}|{now:%Y-%m-%d}", now, {
             "symbol": plan.symbol, "direction": plan.direction, "expiry": plan.expiry,
-            "current": {"strike": an["strike"], "debit": an["debit"]},
-            "shadow": {"strike": an["shadow_strike"], "debit": an.get("shadow_debit")},
-            "spread": an.get("best_spread")})
+            "baseline": {"label": an["baseline_label"], "strike": an["baseline_strike"], "debit": an["baseline_debit"]},
+            "ranked": {"label": an["ranked_label"], "strike": an["ranked_strike"], "debit": an["ranked_debit"]},
+            "actual": {"label": an["actual_label"], "strike": an["strike"], "debit": an["debit"]},
+            "spread": an.get("best_spread"), "p_target": an.get("p_target"),
+            "vol": {k: an.get(k) for k in ("realised_vol", "implied_vol", "forecast_vol")}})
 
 
 # -- metrics (pure) ---------------------------------------------------------
@@ -79,11 +150,10 @@ def forecast_error(rows: list) -> dict:
     return out
 
 
-def calibration(plans: list) -> dict:
-    """Closed scalp plans: predicted P(T1 before SL) against what happened (Brier, and four bins)."""
-    pairs = [(p["levels"]["analytics"]["p_t1"], 1.0 if p.get("t1_hit_at") else 0.0) for p in plans
-             if (p.get("levels", {}).get("analytics") or {}).get("p_t1") is not None
-             and p.get("result_r") is not None]
+def calibration(rows: list) -> dict:
+    """Completed scalp predictions: P(T1 before SL) against what happened (Brier, and four bins)."""
+    pairs = [(r["payload"]["p_t1"], 1.0 if r["outcome"].get("t1_hit") else 0.0) for r in rows
+             if r.get("outcome") and not r["outcome"].get("unavailable") and r["payload"].get("p_t1") is not None]
     out = _enough(len(pairs))
     if pairs:
         base = sum(y for _, y in pairs) / len(pairs)
@@ -95,6 +165,16 @@ def calibration(plans: list) -> dict:
                 out["bins"].append({"from": lo, "n": len(chunk),
                                     "predicted": round(sum(p for p, _ in chunk) / len(chunk), 3),
                                     "observed": round(sum(y for _, y in chunk) / len(chunk), 3)})
+    return out
+
+
+def slippage(fills: list) -> dict:
+    """Recorded fills against the quote the app showed (positive = worse)."""
+    from utils.position_accounting import slippage_pct
+    values = [v for v in (slippage_pct(f) for f in fills) if v is not None]
+    out = _enough(len(values))
+    if values:
+        out.update(mean_pct=round(sum(values) / len(values), 3), worst_pct=round(max(values), 3))
     return out
 
 

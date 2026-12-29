@@ -8,6 +8,7 @@ from datetime import datetime
 
 from utils import option_analytics as oa
 from utils.book_greeks import book_greeks
+from utils.dore_options_engine import DoreOptionsSettings
 
 logger = logging.getLogger(__name__)
 
@@ -44,7 +45,7 @@ def strike_premiums_of(chain: list) -> tuple:
 
 
 def analyse_plan(plan: dict, strike_premiums: dict, spot: float, next_premiums: dict, next_expiry,
-                 now: datetime, lot: float) -> dict:
+                 now: datetime, lot: float, hold_sessions: float = 2.0) -> dict:
     """One row of the panel. Target / stop are a model convention here: +1 / -0.7 sigma of the hold (ATM IV)."""
     symbol, direction, strike = plan["symbol"], plan["direction"], float(plan["strike"])
     row = {"Plan": f"{symbol} {strike:g} {direction}", "Status": plan.get("status") or ""}
@@ -53,7 +54,7 @@ def analyse_plan(plan: dict, strike_premiums: dict, spot: float, next_premiums: 
     if near is None:
         row["Note"] = "no usable ATM IV"
         return row
-    horizon = min(2.0 / oa.TD_YEAR, years)
+    horizon = min(oa.sessions_to_years(hold_sessions), years)
     move = spot * near * math.sqrt(horizon)          # no forecast on this screen: implied vol is used for both
     args = (spot, direction, move, 0.7 * move, years, horizon, near)
     rep = oa.strike_report(strike_premiums, strike, *args, order_qty=lot or 0)
@@ -72,24 +73,40 @@ def analyse_plan(plan: dict, strike_premiums: dict, spot: float, next_premiums: 
 
 
 def portfolio(dore_rows: list, scalp_plans: list, spots: dict, lots: dict, filled: dict = None) -> dict:
-    """Net Greeks of ENTERED positions. `filled` = {plan key: open units from recorded fills}: those plans count at
-    their filled size (0 = closed, excluded); the rest at one lot (one unit where the lot size is unknown)."""
+    """Net Greeks of positions CONFIRMED by recorded fills, at their open quantity (units).
+
+    `filled` = {position id: open units}. A plan without fills contributes nothing and is listed in `unfilled`;
+    a closed position (0 units) is excluded; open units with no live Greeks here are listed in `unpriced`."""
     filled = filled or {}
-    rows = [dict(r, _key=r.get("contract_key")) for r in dore_rows if r.get("status") == "ACTIVE"]
+    plans = [(r.get("contract_key"), f"{r['symbol']} {r.get('strike', 0):g} {r.get('direction', '')}".strip(),
+              r, r.get("status") == "ACTIVE") for r in dore_rows]
     for p in scalp_plans:
         live = (p.get("contract") or {}).get("live") or {}
-        rows.append({"symbol": p["index_name"], "status": "OPEN", "live_delta": live.get("delta"),
-                     "live_theta": live.get("theta"), "live_vega": live.get("vega"), "_key": p.get("plan_id")})
         spots.setdefault(p["index_name"], live.get("spot"))
-    sized = []
-    for r in rows:
-        units = filled.get(r.get("_key"), lots.get(r["symbol"], 1))
-        if units == 0:
+        row = {"symbol": p["index_name"], "live_delta": live.get("delta"), "live_theta": live.get("theta"),
+               "live_vega": live.get("vega")}
+        strike = (p.get("contract") or {}).get("strike") or 0
+        plans.append((p.get("plan_id"), f"{p['index_name']} {strike:g} {p.get('direction', '')} (scalp)".strip(),
+                      row, True))
+    sized, unfilled, positions, priced = [], [], [], set()
+    for key, label, row, is_open_plan in plans:
+        units = filled.get(key)
+        if units is None:
+            if is_open_plan:
+                unfilled.append(label)
             continue
-        sized.append(dict(r, **{k: r[k] * units for k in ("live_delta", "live_theta", "live_vega")
-                                if r.get(k) is not None}))
+        if units <= 0 or key in priced:
+            continue
+        if all(row.get(k) is None for k in ("live_delta", "live_theta", "live_vega")):
+            continue
+        priced.add(key)
+        lot = lots.get(row["symbol"])
+        positions.append({"Position": label, "Units": units, "Lots": round(units / lot, 2) if lot else None})
+        sized.append(dict(row, status="OPEN", **{k: row[k] * units for k in ("live_delta", "live_theta", "live_vega")
+                                                 if row.get(k) is not None}))
     out = book_greeks(sized, spots)
-    out["lot_defaulted"] = sorted({r["symbol"] for r in sized if r.get("_key") not in filled and r["symbol"] not in lots})
+    out.update(lot_defaulted=[], unfilled=unfilled, positions=positions,
+               unpriced=sorted(k for k, u in filled.items() if u > 0 and k not in priced))
     return out
 
 
@@ -115,7 +132,7 @@ def load(dore_rows: list, scalp_plans: list, now: datetime, filled: dict = None)
                     continue
                 spots[symbol] = spot
                 out.append(analyse_plan(plan, premiums, spot, cache.get((symbol, later), ({}, None))[0], later,
-                                        now, lot or 0))
+                                        now, lot or 0, DoreOptionsSettings().option_analytics_hold_sessions))
         except Exception:                                       # noqa: BLE001
             logger.warning("[option_analytics] %s failed", symbol, exc_info=True)
             out.append({"Plan": symbol, "Note": "could not load"})

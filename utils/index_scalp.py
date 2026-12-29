@@ -127,9 +127,12 @@ class ScalpSettings:
     # -- contract
     # -- execution realism: order size for the depth check (units = lot_size x order_lots)
     order_lots: int = 1
-    require_depth: bool = False        # the live lane turns this on; unknown depth then disqualifies
     # -- production activation: model probabilities stay hidden until validated (scripts/validate_options.py)
     show_model_probabilities: bool = False
+    # OFF: entry decisions use only the existing delta-only R:R gates; the model is computed and shown beside them.
+    # ON (needs approval): the model R:R must also pass, and execution grade D or unknown depth rejects.
+    model_gates_enabled: bool = False
+    vol_forecast: oa.VolForecastConfig = field(default_factory=oa.VolForecastConfig)
     probability_label: str = "uncalibrated"     # change only on evidence from the validation report
     target_delta: float = 0.55
     delta_min: float = 0.40
@@ -705,6 +708,55 @@ def round_trip_fees_per_unit(buy_value: float, sell_value: float, index: str,
     return pct + gst + brokerage, bool(lot)
 
 
+def _model_projection(index, direction, contract, entry, bid, ask, stop_pts, t1_pts, t2_pts, pricing,
+                      S: ScalpSettings) -> tuple:
+    """(exit premiums | None, analytics | None, reason it is unavailable). Forecast vol drives first touch."""
+    fwd, years, window = pricing["forward"], pricing["years"], pricing["window_years"]
+    is_call, k = direction == CE, contract.get("strike")
+    mid = contract.get("mid") or entry
+    iv = oa.implied_vol(mid, fwd, k, years, is_call) if years else None
+    if iv is None:
+        return None, None, "Implied volatility cannot be solved from the quote -- the premium cannot be projected"
+    realised = pricing.get("realised")
+    if not realised:
+        return None, None, "Not enough bars for a volatility estimate"
+    atm = pricing.get("atm_iv")
+    fc = oa.forecast_vol(realised, atm or iv, years, S.vol_forecast)
+    sign = 1.0 if is_call else -1.0
+    ft = oa.first_touch(fwd, t1_pts if is_call else stop_pts, stop_pts if is_call else t1_pts, fc["sigma"], window)
+    if ft is None:
+        return None, None, "First-touch model unavailable"
+    p_t1, p_sl = (ft["up"], ft["down"]) if is_call else (ft["down"], ft["up"])
+    t_t1, t_sl = (ft["t_up"], ft["t_down"]) if is_call else (ft["t_down"], ft["t_up"])
+    half = (ask - bid) / 2.0
+
+    def project(points, elapsed, iv_shift=0.0):
+        return oa.project_premium(mid, fwd, fwd + sign * points, k, years, iv, is_call, elapsed, iv_shift)
+
+    def at_bid(mid_px):
+        return max(mid_px - half, 0.0)
+    sl_mid, t1_mid = project(-stop_pts, t_sl), project(t1_pts, t_t1)
+    model = {"stop": max(at_bid(sl_mid), entry * (1.0 - S.max_loss_pct)), "t1": at_bid(t1_mid),
+             "t2": None if t2_pts is None else at_bid(project(t2_pts, window)),
+             "gross_risk": mid - max(sl_mid, mid * (1.0 - S.max_loss_pct)), "gross_reward": t1_mid - mid}
+    fair = oa.bs_price(fwd, k, years, atm, is_call) if atm else None
+    qty = (pricing.get("lot_size") or S.lot_size.get(index) or 0) * S.order_lots
+    ex = oa.execution_quality(bid, ask, contract.get("bid_qty"), contract.get("ask_qty"),
+                              contract.get("volume"), contract.get("oi"), qty, S.model_gates_enabled)
+    analytics = {
+        "iv": round(iv * 100, 2), "implied_vol": round(iv * 100, 2), "realised_vol": round(realised * 100, 2),
+        "forecast_vol": round(fc["sigma"] * 100, 2), "vol_source": fc["source"], "vol_flags": fc["flags"],
+        "forward": round(fwd, 2), "atm_iv": round(atm * 100, 2) if atm else None,
+        "rich_pct": round((mid / fair - 1) * 100, 1) if fair and fair > 0.5 else None,
+        "greeks": {n: round(v, 6) for n, v in oa.bs_greeks(fwd, k, years, iv, is_call).items()},
+        "p_t1": round(p_t1, 3), "p_sl": round(p_sl, 3),
+        "mid": mid, "years": years, "half_spread": half,
+        "exec_grade": ex["grade"], "exec_notes": ex["notes"], "order_qty": qty,
+        "t1_iv_down_1pt": round(at_bid(project(t1_pts, t_t1, -1.0)), 2),
+    }
+    return model, analytics, None
+
+
 def build_levels(direction: str, spot: float, atr: float, contract: dict,
                  settings: ScalpSettings = DEFAULT_SETTINGS, index: str = "",
                  fvg: Optional[dict] = None, pricing: Optional[dict] = None) -> tuple:
@@ -726,51 +778,15 @@ def build_levels(direction: str, spot: float, atr: float, contract: dict,
     t1_raw = entry + d * t1_pts
     t2_raw = None if t2_pts is None else entry + d * t2_pts
     analytics, method = None, "delta-only (ignores gamma and theta)"
-    model = None
+    model, model_note = None, None
     if pricing is not None:           # full repricing on the trading clock; exits at the BID
-        fwd, years, window = pricing["forward"], pricing["years"], pricing["window_years"]
-        sigma, is_call, k = pricing["sigma"], direction == CE, contract["strike"]
-        mid = contract.get("mid") or entry
-        iv = oa.implied_vol(mid, fwd, k, years, is_call) if years else None
-        if iv is None:
-            return None, "Implied volatility cannot be solved from the quote -- the premium cannot be projected"
-        if not sigma:
-            return None, "Not enough bars for a volatility estimate"
-        sign = 1.0 if is_call else -1.0
-        ft = oa.first_touch(fwd, t1_pts if is_call else stop_pts, stop_pts if is_call else t1_pts, sigma, window)
-        if ft is None:
-            return None, "First-touch model unavailable"
-        p_t1, p_sl = (ft["up"], ft["down"]) if is_call else (ft["down"], ft["up"])
-        t_t1, t_sl = (ft["t_up"], ft["t_down"]) if is_call else (ft["t_down"], ft["t_up"])
-        half = (ask - bid) / 2.0
-
-        def project(points, elapsed, iv_shift=0.0):
-            return oa.project_premium(mid, fwd, fwd + sign * points, k, years, iv, is_call, elapsed, iv_shift)
-
-        def at_bid(mid_px):
-            return max(mid_px - half, 0.0)
-        sl_mid, t1_mid = project(-stop_pts, t_sl), project(t1_pts, t_t1)
-        model = {"stop": max(at_bid(sl_mid), entry * (1.0 - S.max_loss_pct)), "t1": at_bid(t1_mid),
-                 "t2": None if t2_pts is None else at_bid(project(t2_pts, window)),
-                 "gross_risk": mid - max(sl_mid, mid * (1.0 - S.max_loss_pct)), "gross_reward": t1_mid - mid}
-        method = "Black-76 repricing at the expected first-touch time (IV flat), exits at the bid"
-        ref_iv = pricing.get("atm_iv")
-        fair = oa.bs_price(fwd, k, years, ref_iv, is_call) if ref_iv else None
-        lot = S.lot_size.get(index) or 0
-        ex = oa.execution_quality(bid, ask, contract.get("bid_qty"), contract.get("ask_qty"),
-                                  contract.get("volume"), contract.get("oi"), lot * S.order_lots, S.require_depth)
-        if ex["grade"] == "D":
-            return None, "Execution quality D: " + (", ".join(ex["notes"]) or f"spread {ex['spread_pct']:.1f}%")
-        analytics = {
-            "iv": round(iv * 100, 2), "realised_vol": round(sigma * 100, 2), "forward": round(fwd, 2),
-            "atm_iv": round(ref_iv * 100, 2) if ref_iv else None,
-            "rich_pct": round((mid / fair - 1) * 100, 1) if fair and fair > 0.5 else None,
-            "greeks": {n: round(v, 6) for n, v in oa.bs_greeks(fwd, k, years, iv, is_call).items()},
-            "p_t1": round(p_t1, 3), "p_sl": round(p_sl, 3),
-            "mid": mid, "years": years, "half_spread": half,
-            "exec_grade": ex["grade"], "exec_notes": ex["notes"], "order_qty": lot * S.order_lots,
-            "t1_iv_down_1pt": round(at_bid(project(t1_pts, t_t1, -1.0)), 2),
-        }
+        model, analytics, model_note = _model_projection(index, direction, contract, entry, bid, ask, stop_pts,
+                                                          t1_pts, t2_pts, pricing, S)
+        if S.model_gates_enabled:
+            if model is None:
+                return None, model_note
+            if analytics["exec_grade"] == "D":
+                return None, "Execution quality D: " + (", ".join(analytics["exec_notes"]) or "wide spread")
     risk, reward = entry - sl_raw, t1_raw - entry
     if risk <= 0 or sl_raw <= 0:
         return None, "Stop could not be placed below the entry premium"
@@ -793,13 +809,18 @@ def build_levels(direction: str, spot: float, atr: float, contract: dict,
         fee_ms, _ = round_trip_fees_per_unit(entry_fill, m_stop, index, S)
         m_reward, m_loss = m_t1 - entry_fill - fee_mt, entry_fill - m_stop + fee_ms
         m_net = m_reward / m_loss if (m_reward > 0 and m_loss > 0) else 0.0
-        rr_gross, rr_net = min(rr_gross, m_gross), min(rr_net, m_net)
-        sl_raw, t1_raw, t2_raw = model["stop"], model["t1"], model["t2"]
+        analytics.update(rr_gross_model=round(m_gross, 2), rr_net_model=round(m_net, 2))
+        if S.model_gates_enabled:
+            rr_gross, rr_net = min(rr_gross, m_gross), min(rr_net, m_net)
     if rr_gross < S.min_rr:
         return None, f"Gross R:R {rr_gross:.2f} below the {S.min_rr:g} minimum{blocked_by}"
     if rr_net < S.min_net_rr:
         return None, (f"Net R:R {rr_net:.2f} (gross {rr_gross:.2f}) below the {S.min_net_rr:g} minimum after "
                       f"slippage, spread and charges{blocked_by}")
+    loss_capped = (entry - d * stop_pts) < entry * (1.0 - S.max_loss_pct)
+    if model is not None:          # published premium estimates are the model's; index levels are unchanged
+        sl_raw, t1_raw, t2_raw = model["stop"], model["t1"], model["t2"]
+        loss_capped = sl_raw <= entry * (1.0 - S.max_loss_pct) + 1e-9
     step = S.premium_round
     return {
         "index": idx_levels,
@@ -808,8 +829,9 @@ def build_levels(direction: str, spot: float, atr: float, contract: dict,
             "stop_est": _round_to(sl_raw, step), "t1_est": _round_to(t1_raw, step), "t2_est": None if t2_raw is None else _round_to(t2_raw, step),
             "method": method, "delta_used": d,
             "delta_known": True,
-            "loss_capped": sl_raw <= entry * (1.0 - S.max_loss_pct) + 1e-9,
+            "loss_capped": loss_capped,
         },
+        "model_note": model_note,
         "rr_gross": round(rr_gross, 2), "rr_net": round(rr_net, 2), "analytics": analytics,
         "costs": {"slippage_pct_per_side": S.slippage_pct, "half_spread": round(half_spread, 2),
                   "fees_per_unit_target": round(fee_t, 3), "brokerage_included": brokerage_in},
@@ -839,7 +861,7 @@ def _pricing(chain_rows: list, expiry, dr: dict, now: datetime, bars: pd.DataFra
         ref_iv = sum(ivs) / len(ivs) if ivs else None
     window = max(oa.trading_minutes(now, pd.Timestamp(dr["time_stop"]).to_pydatetime()), 5.0) / oa.YEAR_MIN
     return {"forward": fwd, "years": years, "window_years": window, "atm_iv": ref_iv,
-            "sigma": oa.realised_vol_intraday(bars[bars.index + BAR <= now])}
+            "realised": oa.realised_vol_intraday(bars[bars.index + BAR <= now])}
 
 
 # ══════════════════════════════════════════════════════════════════
@@ -848,7 +870,7 @@ def _pricing(chain_rows: list, expiry, dr: dict, now: datetime, bars: pd.DataFra
 
 def evaluate_index(index: str, idx_df: pd.DataFrame, fut_df: Optional[pd.DataFrame],
                    chain_loader: Callable[[], tuple], now: datetime,
-                   settings: ScalpSettings = DEFAULT_SETTINGS) -> dict:
+                   settings: ScalpSettings = DEFAULT_SETTINGS, lot_size: Optional[int] = None) -> dict:
     """chain_loader() -> (chain_rows, expiry 'YYYY-MM-DD', dte_calendar_days); called only once a direction is
     live, so a quiet index costs no option-chain call."""
     S = settings
@@ -876,7 +898,7 @@ def evaluate_index(index: str, idx_df: pd.DataFrame, fut_df: Optional[pd.DataFra
         res.update(reason=why, direction=dr["direction"])
         return res
     levels, why = build_levels(dr["direction"], dr["close"], dr["atr"], contract, S, index, dr["fvg"],
-                               _pricing(rows, expiry, dr, now, idx_df))
+                               dict(_pricing(rows, expiry, dr, now, idx_df), lot_size=lot_size))
     if levels is None:
         res.update(reason=why, direction=dr["direction"])
         return res
@@ -1003,8 +1025,10 @@ def compute_index_scalps(now: Optional[datetime] = None,
     store = store if store is not None else persist.default_store()
     out: dict = {}
     with critical():
-        settings = replace(settings, require_depth=True,
-                           lot_size={**_lot_sizes(settings.indices, now.date()), **settings.lot_size})
+        # order size for the depth read only; lot sizes enter entry gates only when model gates are on
+        lots = _lot_sizes(settings.indices, now.date())
+        if settings.model_gates_enabled:
+            settings = replace(settings, lot_size={**lots, **settings.lot_size})
         for index in settings.indices:
             try:
                 idx_df = _fetch_bars(index, futures=False)
@@ -1015,7 +1039,7 @@ def compute_index_scalps(now: Optional[datetime] = None,
                     loaded = load()
                     seen.extend(loaded[0])
                     return loaded
-                res = evaluate_index(index, idx_df, fut_df, _capture, now, settings)
+                res = evaluate_index(index, idx_df, fut_df, _capture, now, settings, lots.get(index))
                 if store is not None:
                     try:
                         out[index] = persist.sync_index(index, res, idx_df, seen, load, now, store)

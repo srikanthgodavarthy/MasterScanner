@@ -736,6 +736,12 @@ class DoreOptionsSettings:
     enable_greek_strike_ranking: bool = False     # activate after validation; off = shadow logging only
     show_model_probabilities: bool = False
     greek_ranking_min_ev_edge_pct: float = 2.0
+    # Holding period for the shared option analytics, in TRADING SESSIONS. Separate from
+    # greeks_scenario_hold_days, which is calendar days and drives only the older Greek scenario.
+    option_analytics_hold_sessions: float = 2.0
+    # Forecast-vol variance blend (option_analytics.forecast_vol). Untuned starting weights.
+    option_vol_w_realised: float = 0.40
+    option_vol_w_implied: float = 0.60
 
     # Scenario horizon in CALENDAR days -- mirrors
     # MAX_DORE_OPTIONS_PLAN_AGE_DAYS (2) in utils.dore_options_persistence,
@@ -3321,15 +3327,22 @@ def _iv_skew_caution(ce_iv: Optional[float], pe_iv: Optional[float], dir_: str,
     return None
 
 
-def _greek_inputs(sig, expiry, rv, settings) -> Optional[dict]:
+def _greek_inputs(sig, chain, rv, settings) -> Optional[dict]:
     """Underlying target (expected move) and stop (1 ATR) in points, trading time to expiry and of the hold,
-    and the realised volatility used as the forecast."""
+    and realised, ATM implied and FORECAST volatility. None without an implied vol: realised never stands in."""
     spot, atr, move = float(sig.current_price or 0), float(sig.atr or 0), float(sig.expected_move or 0)
-    years = oa.years_to_expiry(expiry, _now_ist_naive())
-    if not (spot > 0 and atr > 0 and move > 0 and years and rv):
+    years = oa.years_to_expiry(chain.expiry, _now_ist_naive())
+    if not (spot > 0 and atr > 0 and move > 0 and years and chain.strike_premiums):
         return None
-    hold = float(settings.greeks_scenario_hold_days) * oa.TD_YEAR / 365.0 / oa.TD_YEAR
-    return {"spot": spot, "target": move, "stop": atr, "years": years, "horizon": min(hold, years), "sigma": rv}
+    horizon = min(oa.sessions_to_years(settings.option_analytics_hold_sessions), years)
+    implied = oa.atm_iv(chain.strike_premiums, spot, years)
+    if implied is None:
+        return None
+    cfg = oa.VolForecastConfig(w_realised=settings.option_vol_w_realised, w_implied=settings.option_vol_w_implied,
+                               horizon_sessions=settings.option_analytics_hold_sessions)
+    fc = oa.forecast_vol(rv, implied, years, cfg)
+    return {"spot": spot, "target": move, "stop": atr, "years": years, "horizon": horizon, "sigma": fc["sigma"],
+            "realised": rv, "atm_implied": implied, "vol_source": fc["source"], "vol_flags": fc["flags"]}
 
 
 def _now_ist_naive():
@@ -3338,12 +3351,15 @@ def _now_ist_naive():
 
 
 def _greek_report(sig, chain, dir_, strike, rv, settings) -> Optional[dict]:
-    i = _greek_inputs(sig, chain.expiry, rv, settings)
-    if i is None or not chain.strike_premiums:
+    i = _greek_inputs(sig, chain, rv, settings)
+    if i is None:
         return None
     key = strike if strike in chain.strike_premiums else round(strike, 2)
-    return oa.strike_report(chain.strike_premiums, key, i["spot"], dir_, i["target"], i["stop"],
-                            i["years"], i["horizon"], i["sigma"])
+    rep = oa.strike_report(chain.strike_premiums, key, i["spot"], dir_, i["target"], i["stop"],
+                           i["years"], i["horizon"], i["sigma"], realised=i["realised"])
+    if rep:
+        rep.update(vol_source=i["vol_source"], vol_flags=i["vol_flags"])
+    return rep
 
 
 def _greek_tier_reports(sig, chain, dir_, strikes, rv, settings) -> dict:
@@ -3368,21 +3384,27 @@ def _greek_primary(reports: dict, ok: dict, current: str, min_edge: float) -> st
     return current
 
 
-def _dore_analytics(sig, chain, dir_, strike, reports, label, ranked_from, ok, rv, settings) -> Optional[dict]:
+def _dore_analytics(sig, chain, dir_, strike, reports, labels: dict, strikes: dict, rv, settings) -> Optional[dict]:
+    """`labels` = {"baseline", "ranked", "actual"}: baseline is the engine's own pick before any Greek ranking,
+    ranked is what the ranking would pick, actual is what the plan uses. `strike` is the plan's actual strike."""
     try:
-        rep = reports.get(label)
+        rep = reports.get(labels["actual"])
         if not rep or rep["strike"] not in (strike, round(strike, 2)):
             rep = _greek_report(sig, chain, dir_, strike, rv, settings)     # structurally anchored strike
         if not rep:
             return None
-        i = _greek_inputs(sig, chain.expiry, rv, settings)
+        i = _greek_inputs(sig, chain, rv, settings)
         spread = oa.best_debit_spread(chain.strike_premiums, rep["strike"], i["spot"], dir_, i["target"],
                                       i["stop"], i["years"], i["horizon"], i["sigma"])
-        shadow = _greek_primary(reports, ok, label, settings.greek_ranking_min_ev_edge_pct)
-        return {**rep, "tier_ev_pct": {k: r["ev_pct"] for k, r in reports.items() if r},
-                "ranked_from": ranked_from, "shadow_label": shadow,
-                "shadow_strike": reports[shadow]["strike"] if reports.get(shadow) else rep["strike"],
-                "shadow_debit": reports[shadow]["debit"] if reports.get(shadow) else rep["debit"],
+        picks = {}
+        for name in ("baseline", "ranked"):
+            # same label as actual -> the actual strike (which may be the structural anchor)
+            r = rep if labels[name] == labels["actual"] else reports.get(labels[name])
+            picks[f"{name}_strike"] = r["strike"] if r else strikes[labels[name]]["strike"]
+            picks[f"{name}_debit"] = r["debit"] if r else None
+        return {**rep, **picks, **{f"{k}_label": v for k, v in labels.items()},
+                "tier_ev_pct": {k: r["ev_pct"] for k, r in reports.items() if r},
+                "ranked_from": labels["baseline"] if labels["actual"] != labels["baseline"] else None,
                 "skew_25d": oa.skew_25d(chain.strike_premiums, i["spot"], i["years"]), "best_spread": spread,
                 "better_structure": ("SPREAD" if spread and spread["ev_pct"] > rep["ev_pct"] else "SINGLE")}
     except Exception:                                   # noqa: BLE001
@@ -5083,17 +5105,19 @@ def compute_dore_trade_plan(
     # premium/risk/reward simply come back None), not a rejection reason.
     _rv = oa.realised_vol_daily(open_prices, high_prices, low_prices, close_prices)
     _rotation_forced = (rotation_aligned <= -settings.sector_rotation_defensive_at)
-    _tier_reports, _ranked_from = _greek_tier_reports(sig, chain, dir_, strikes, _rv, settings), None
-    if settings.enable_greek_strike_ranking and not _anchor_applied and not _rotation_forced:
-        _best = _greek_primary(_tier_reports, per_label_ok, _primary_label,
-                               settings.greek_ranking_min_ev_edge_pct)
-        if _best != _primary_label:
-            _ranked_from, _primary_label = _primary_label, _best
-            (_, all_reasons, primary_premium_quality, primary_oi_quality, _,
-             primary_quote) = _build_candidate(
-                _best, strikes[_best], dir_, chain, sig, settings,
-                calendar_dte=(calendar_dte if calendar_dte is not None else dte),
-                years_to_expiry=_yrs_left, theta_verdict=_theta_verdict)
+    # baseline is fixed BEFORE ranking; the ranked pick is computed from it and applied only when enabled
+    _baseline_label = _primary_label
+    _tier_reports = _greek_tier_reports(sig, chain, dir_, strikes, _rv, settings)
+    _ranked_label = (_baseline_label if (_anchor_applied or _rotation_forced) else
+                     _greek_primary(_tier_reports, per_label_ok, _baseline_label,
+                                    settings.greek_ranking_min_ev_edge_pct))
+    if settings.enable_greek_strike_ranking and _ranked_label != _baseline_label:
+        _primary_label = _ranked_label
+        (_, all_reasons, primary_premium_quality, primary_oi_quality, _,
+         primary_quote) = _build_candidate(
+            _primary_label, strikes[_primary_label], dir_, chain, sig, settings,
+            calendar_dte=(calendar_dte if calendar_dte is not None else dte),
+            years_to_expiry=_yrs_left, theta_verdict=_theta_verdict)
 
     if not per_label_ok[_primary_label]:
         detail = " | ".join(
@@ -5430,9 +5454,9 @@ def compute_dore_trade_plan(
         greeks=_plan_greeks,
         gamma_blast=_gamma_blast,
         strike_oi=_strike_oi,
-        analytics=_dore_analytics(sig, chain, dir_, primary.strike, _tier_reports, _primary_label,
-                                  _ranked_from,
-                                  {} if (_anchor_applied or _rotation_forced) else per_label_ok, _rv, settings),
+        analytics=_dore_analytics(sig, chain, dir_, primary.strike, _tier_reports,
+                                  {"baseline": _baseline_label, "ranked": _ranked_label, "actual": _primary_label},
+                                  strikes, _rv, settings),
     )
     _an = _plan_out.analytics
     if _an:
@@ -5441,7 +5465,9 @@ def compute_dore_trade_plan(
                  if settings.show_model_probabilities else "")
         _plan_out.reasons = list(_plan_out.reasons or []) + [
             (f"Greek ranking: {_an['ranked_from']} replaced by the higher-EV tier. " if _an["ranked_from"] else "")
-            + f"Model (uncalibrated): {_prob}IV {_an['iv']:.1f} vs realised {_an['realised_vol']:.1f}, "
+            + f"Model (uncalibrated): {_prob}vol implied {_an['implied_vol']:.1f} / realised "
+            + (f"{_an['realised_vol']:.1f}" if _an.get("realised_vol") else "n/a")
+            + f" / forecast {_an['forecast_vol']:.1f}, "
             + f"execution {_an['exec_grade']}"]
     if _high_iv_route is None:
         return _plan_out

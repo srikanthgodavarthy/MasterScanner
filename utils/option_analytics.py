@@ -589,7 +589,8 @@ def _leg(strike_premiums, forward, years, strike, leg, side):
 
 def strike_report(strike_premiums: dict, strike: float, spot: float, direction: str, target: float, stop: float,
                   years: float, horizon_years: float, sigma: float, order_qty: float = 0.0,
-                  cost_per_unit: float = 0.0, depth: Optional[dict] = None) -> Optional[dict]:
+                  cost_per_unit: float = 0.0, depth: Optional[dict] = None,
+                  realised: Optional[float] = None) -> Optional[dict]:
     """Single-option analytics for one DORE candidate: IV, value at ATM IV, execution (Level-1 grade AND a quantity-aware
     estimate) and EV net of the estimated friction. `depth` = {"bid_levels": [...], "ask_levels": [...]} when a multi-level
     book is available; the option chain alone gives Level-1 only, and the report says which it used."""
@@ -614,7 +615,9 @@ def strike_report(strike_premiums: dict, strike: float, spot: float, direction: 
     ref_iv = atm_iv(strike_premiums, spot, years)
     fair = bs_price(fwd, strike, years, ref_iv, direction == "CE") if ref_iv else None
     res.update(strike=strike, iv=round(leg[2] * 100, 2), atm_iv=round(ref_iv * 100, 2) if ref_iv else None,
-               forecast_vol=round(sigma * 100, 2), realised_vol=round(sigma * 100, 2),     # realised_vol: V2 key, kept
+               # three separate numbers, in percent. `sigma` is the FORECAST; `realised` is history (None if not supplied)
+               implied_vol=round(leg[2] * 100, 2), forecast_vol=round(sigma * 100, 2),
+               realised_vol=round(realised * 100, 2) if realised else None,
                fair_atm=round(fair, 2) if fair else None,
                rich_pct=round((leg[4] / fair - 1) * 100, 1) if fair and fair > 0.5 else None,
                exec_grade=ex["grade"], exec_notes=ex["notes"], exec_basis=ex["basis"], exec_depth_ok=ex["depth_ok"],
