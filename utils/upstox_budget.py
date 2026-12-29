@@ -55,6 +55,19 @@ def _env_float(name: str, default: float) -> float:
 _priority: ContextVar[str] = ContextVar("upstox_priority", default="bulk")
 
 
+_tally = threading.local()
+
+
+@contextlib.contextmanager
+def tally():
+    """Count the requests this thread is granted inside the block, by tag (retries included)."""
+    previous, _tally.counts = getattr(_tally, "counts", None), {}
+    try:
+        yield _tally.counts
+    finally:
+        _tally.counts = previous
+
+
 @contextlib.contextmanager
 def critical():
     """Calls made inside this block (same thread) use the critical priority."""
@@ -133,6 +146,9 @@ class UpstoxBudget:
                     self._ts.append(now)
                     self._tags.append(tag or "-")
                     self._maybe_log(now)
+                    counts = getattr(_tally, "counts", None)
+                    if counts is not None:
+                        counts[tag or "-"] = counts.get(tag or "-", 0) + 1
                     return True
                 if now + wait > deadline:
                     if priority != "critical":

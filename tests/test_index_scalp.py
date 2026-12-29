@@ -459,6 +459,8 @@ def fake_upstox(monkeypatch):
         return _chain(spot=int(round(float(td["close"].iloc[-1]) / 50) * 50), chain_spot=float(td["close"].iloc[-1]))
     monkeypatch.setattr(uc, "_get_option_chain_with_retry", chain)
     monkeypatch.setattr(sc, "_lot_sizes", lambda indices, day: {i: 75 for i in indices})
+    from utils import index_scalp_reversal as rev
+    rev.reset_caches()
     return calls, _close(td)
 
 
@@ -466,9 +468,9 @@ def test_refresh_stays_within_nine_upstox_calls(fake_upstox):
     calls, now = fake_upstox
     out = sc.compute_index_scalps(now=now)
     assert set(out) == {"NIFTY", "BANKNIFTY", "SENSEX"}
-    assert calls["today"] == 6                          # 2 per index (index + futures)
+    assert 9 <= calls["today"] <= 12                    # 5m index + futures, 1m index, +1m futures on a candidate
     assert calls["chain"] <= 3
-    assert calls["today"] + calls["chain"] + calls["expiry"] <= 12     # 6 + 3 chains (+ uncached expiry in this stub)
+    assert calls["today"] + calls["chain"] + calls["expiry"] <= 18     # 12 + 3 chains (+ uncached expiry in this stub)
 
 
 def test_one_failing_index_does_not_affect_the_others(fake_upstox, monkeypatch):

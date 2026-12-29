@@ -6188,6 +6188,8 @@ def _index_scalp_table_html(results: dict, as_of=None) -> str:
             continue
         dr = r.get("direction_read") or {}
         notes = list(dr.get("feed_notes") or [])
+        if dr.get("reversal_state"):
+            notes.append("reversal state " + dr["reversal_state"].replace("_", " ").lower())
         cmp_cell = _cmp(dr)
         if r.get("status") != "SIGNAL":
             ntxt = _sub(html.escape(" · ".join(notes))) if notes else ""
@@ -6318,7 +6320,8 @@ def _index_scalp_plans_html(plans: list, closed: bool) -> str:
             col = "#3fb950" if d > 0 else "#f85149" if d < 0 else "#8b949e"
             pnl = f'<span style="color:{col};">{d:+,.2f} ({d / entry * 100:+.2f}%)</span>'
         marked, stopped = set(), set()
-        cells = [html.escape(p["index_name"]), f"{p['contract']['strike']:g} {p['direction']}",
+        cells = [html.escape(p["index_name"]), f"{p['contract']['strike']:g} {p['direction']}"
+                 + (" ⚡REV" if p["levels"].get("path") == "reversal" else ""),
                  f"{p['seen_at']:%d %b %H:%M}", m(entry),
                  m(px) + (note if closed else ""), pnl]
         if closed:

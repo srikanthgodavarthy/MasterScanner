@@ -74,6 +74,7 @@ from __future__ import annotations
 import copy
 import logging
 import math
+import time as _clock
 from dataclasses import dataclass, field, replace
 from datetime import date, datetime, time, timedelta
 from typing import Callable, Optional
@@ -124,6 +125,7 @@ class ScalpSettings:
     hard_exit: time = time(15, 30)           # continuous trading end (all stocks, from 2026-12-07)
     # -- fair value gaps: an unfilled opposing 5m FVG caps the targets
     fvg_filter: bool = True
+    fast_reversal: bool = True         # utils/index_scalp_reversal.py; False = trend engine only
     fvg_min_gap_atr: float = 0.10      # smaller gaps are noise
     # EXPERIMENTAL: buffer and minimums are unvalidated until the FVG on/off replay supports them
     fvg_buffer_atr: float = 0.10       # target stops short of the near edge by this much ATR ...
@@ -884,12 +886,24 @@ def _pricing(chain_rows: list, expiry, dr: dict, now: datetime, bars: pd.DataFra
 
 def evaluate_index(index: str, idx_df: pd.DataFrame, fut_df: Optional[pd.DataFrame],
                    chain_loader: Callable[[], tuple], now: datetime,
-                   settings: ScalpSettings = DEFAULT_SETTINGS, lot_size: Optional[int] = None) -> dict:
+                   settings: ScalpSettings = DEFAULT_SETTINGS, lot_size: Optional[int] = None,
+                   fast_loader: Optional[Callable] = None) -> dict:
     """chain_loader() -> (chain_rows, expiry 'YYYY-MM-DD', dte_calendar_days); called only once a direction is
     live, so a quiet index costs no option-chain call."""
     S = settings
     res: dict = {"index": index, "status": "NO_SIGNAL", "reason": "", "as_of": now}
-    dr = evaluate_direction(idx_df, fut_df, now, S)
+    def read(**kw):
+        d = evaluate_direction(idx_df, fut_df, now, S, **kw)
+        if fast_loader is not None and S.fast_reversal:           # [2026-12-29] 1-minute reversal path
+            from utils import index_scalp_reversal as rev
+            try:
+                d = rev.apply(d, fast_loader, idx_df, now,
+                              replace(S, last_entry=kw.get("last_entry") or S.last_entry))
+            except Exception:                                   # noqa: BLE001 -- trend engine stands alone
+                logger.warning("[index_scalp] %s reversal read failed", index, exc_info=True)
+        return d
+
+    dr = read()
     res["direction_read"] = dr
     if dr["direction"] is None:
         res["reason"] = dr["blocked"] or "No signal"
@@ -902,7 +916,7 @@ def evaluate_index(index: str, idx_df: pd.DataFrame, fut_df: Optional[pd.DataFra
         return res
     res.update(expiry=expiry, dte=dte)
     if dte == 0:                                  # expiry day: earlier cut-off, same bars
-        dr = evaluate_direction(idx_df, fut_df, now, S, last_entry=S.last_entry_expiry_day)
+        dr = read(last_entry=S.last_entry_expiry_day)
         res["direction_read"] = dr
         if dr["direction"] is None:
             res["reason"] = dr["blocked"] or "No signal"
@@ -916,6 +930,8 @@ def evaluate_index(index: str, idx_df: pd.DataFrame, fut_df: Optional[pd.DataFra
     if levels is None:
         res.update(reason=why, direction=dr["direction"])
         return res
+    if dr.get("path"):
+        levels["path"] = dr["path"]
     res.update(status="SIGNAL", direction=dr["direction"], contract=contract, levels=levels,
                spot=dr["close"], since=dr["since"], age_bars=dr["age_bars"], score=dr["score"],
                trend_since=dr["trend_since"], votes=dr["votes"], atr=dr["atr"], time_stop=dr["time_stop"],
@@ -997,6 +1013,20 @@ def _fetch_bars(index: str, futures: bool) -> pd.DataFrame:
     return both[~both.index.duplicated(keep="last")].sort_index()
 
 
+def _fast_loader(index: str, now: datetime) -> Callable:
+    """Today's 1-minute bars (index, or nearest futures), cached per instrument and latest completed candle."""
+    from utils import index_scalp_reversal as rev
+    from utils import upstox_client as uc
+
+    def _load(futures: bool) -> pd.DataFrame:
+        key = uc.resolve_futures_instrument_key(index) if futures else uc._INDEX_INSTRUMENT_KEYS.get(index.upper())
+        if not key:
+            return pd.DataFrame()
+        return rev.cached_bars(key, now, lambda: uc._fetch_intraday_candles(key, unit="minutes", interval="1"))
+    _load.key = index                      # identifies the incremental engine state
+    return _load
+
+
 def _chain_loader_for(index: str) -> Callable[[], tuple]:
     def _load():
         from utils import upstox_client as uc
@@ -1032,10 +1062,11 @@ def _lot_sizes(indices, day) -> dict:
 def compute_index_scalps(now: Optional[datetime] = None,
                          settings: ScalpSettings = DEFAULT_SETTINGS, store=None) -> dict:
     """{index: result}. One failing index never affects the others. Upstox calls run at CRITICAL priority.
-    Calls per refresh: 2 per index (today's index and futures bars) + 1 chain per index that has a live
-    direction (expiry and warm-up history are cached) = at most 9; <= ~6 in a quiet market."""
+    Calls per refresh: per index, today's 5m index and futures bars and 1m index bars, + 1m futures only when a
+    bar passes the reversal's index-only rules, + 1 chain with a live direction (expiry and warm-up history are
+    cached). Each result carries "perf": thread CPU ms and granted Upstox requests by tag."""
     from utils.time_utils import now_ist
-    from utils.upstox_budget import critical
+    from utils.upstox_budget import critical, tally
     now = now or now_ist().replace(tzinfo=None)
     from utils import index_scalp_persistence as persist
     store = store if store is not None else persist.default_store()
@@ -1046,28 +1077,36 @@ def compute_index_scalps(now: Optional[datetime] = None,
         if settings.model_gates_enabled:
             settings = replace(settings, lot_size={**lots, **settings.lot_size})
         for index in settings.indices:
-            try:
-                idx_df = _fetch_bars(index, futures=False)
-                fut_df = _fetch_bars(index, futures=True)
-                load, seen = _chain_loader_for(index), []
+            cpu = _clock.thread_time()
+            with tally() as requests_made:
+                try:
+                    idx_df = _fetch_bars(index, futures=False)
+                    fut_df = _fetch_bars(index, futures=True)
+                    load, seen = _chain_loader_for(index), []
 
-                def _capture(load=load, seen=seen):
-                    loaded = load()
-                    seen.extend(loaded[0])
-                    return loaded
-                res = evaluate_index(index, idx_df, fut_df, _capture, now, settings, lots.get(index))
-                if store is not None:
-                    try:
-                        out[index] = persist.sync_index(index, res, idx_df, seen, load, now, store,
+                    def _capture(load=load, seen=seen):
+                        loaded = load()
+                        seen.extend(loaded[0])
+                        return loaded
+                    res = evaluate_index(index, idx_df, fut_df, _capture, now, settings, lots.get(index),
+                                         _fast_loader(index, now))
+                    synced = None
+                    if store is not None:
+                        try:
+                            synced = persist.sync_index(index, res, idx_df, seen, load, now, store,
                                                         settings=settings)
-                        continue
-                    except Exception:                           # noqa: BLE001 -- e.g. table not created
-                        logger.exception("[index_scalp] %s persistence failed", index)
-                        res["persistence_error"] = True
-                out[index] = anchor_entry(res, seen, now, _ENTRY_ANCHORS, settings)
-            except Exception:                                    # noqa: BLE001
-                logger.exception("[index_scalp] %s failed (non-fatal)", index)
-                out[index] = {"index": index, "status": "NO_SIGNAL", "reason": "Error -- see logs", "as_of": now}
+                        except Exception:                           # noqa: BLE001 -- e.g. table not created
+                            logger.exception("[index_scalp] %s persistence failed", index)
+                            res["persistence_error"] = True
+                    out[index] = synced if synced is not None else anchor_entry(res, seen, now, _ENTRY_ANCHORS,
+                                                                                settings)
+                except Exception:                                    # noqa: BLE001
+                    logger.exception("[index_scalp] %s failed (non-fatal)", index)
+                    out[index] = {"index": index, "status": "NO_SIGNAL", "reason": "Error -- see logs", "as_of": now}
+            out[index]["perf"] = {"cpu_ms": round((_clock.thread_time() - cpu) * 1000.0, 1),
+                                  "api_calls": sum(requests_made.values()), "by_tag": dict(requests_made)}
+            logger.info("[index_scalp] %s perf: %.1f ms CPU, %d Upstox requests %s", index,
+                        out[index]["perf"]["cpu_ms"], out[index]["perf"]["api_calls"], out[index]["perf"]["by_tag"])
     for index, r in out.items():
         if r["status"] == "SIGNAL":
             c, lv = r["contract"], r["levels"]
