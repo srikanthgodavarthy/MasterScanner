@@ -1288,6 +1288,17 @@ _GREEKS_CAPTURE_MAX_MONEYNESS = 0.15
 _GREEK_KEYS = ("delta", "gamma", "theta", "vega", "iv")
 
 
+def _strike_depth_fields(row: dict) -> dict:
+    """Top-of-book size and volume per leg, for execution-quality grading. Absent stays absent."""
+    out = {}
+    for leg, p in (("call_options", "ce"), ("put_options", "pe")):
+        md = (row.get(leg) or {}).get("market_data") or {}
+        for src in ("bid_qty", "ask_qty", "volume"):
+            if md.get(src) is not None:
+                out[f"{p}_{src}"] = md[src]
+    return out
+
+
 def _strike_greeks_fields(row: dict, spot: Optional[float]) -> dict:
     """Flat {ce_delta, ce_gamma, ce_theta, ce_vega, ce_iv, pe_*} for one
     chain row, or {} when the strike is outside the capture band or
@@ -1557,6 +1568,7 @@ def fetch_oi_resistance(index: str = "NIFTY", expiry_date: str | None = None) ->
                 "ce_ask": ((r.get("call_options") or {}).get("market_data") or {}).get("ask_price", 0) or 0,
                 "pe_bid": ((r.get("put_options") or {}).get("market_data") or {}).get("bid_price", 0) or 0,
                 "pe_ask": ((r.get("put_options") or {}).get("market_data") or {}).get("ask_price", 0) or 0,
+                **_strike_depth_fields(r),
                 # [2026-10-23, Greeks Phase 1] per-strike delta/gamma/
                 # theta/vega/iv for both legs (near-spot band only) --
                 # see _strike_greeks_fields()'s docstring. Additive: no
@@ -2742,6 +2754,7 @@ def fetch_stock_atm_option(symbol: str) -> Optional[dict]:
                 "ce_ask": _md(r, "call_options", "ask_price"),
                 "pe_bid": _md(r, "put_options", "bid_price"),
                 "pe_ask": _md(r, "put_options", "ask_price"),
+                **_strike_depth_fields(r),
                 # [2026-10-23, Greeks Phase 1] see the identical addition
                 # in fetch_oi_resistance() and _strike_greeks_fields().
                 **_strike_greeks_fields(r, spot),

@@ -66,6 +66,8 @@ from utils.dore_options_engine import (
     OptionTradePlan, DoreRejection,
 )
 
+from utils import option_validation
+from utils.time_utils import now_ist
 logger = logging.getLogger(__name__)
 
 _INDICES = ("NIFTY", "SENSEX", "BANKNIFTY")
@@ -637,6 +639,7 @@ def top_dore_trade_plans(
             # wins the label here since it's the more specific signal.
             result.source = "PB" if symbol in squeeze_release_symbols else "LS"
             plans.append(result)
+            option_validation.log_dore_shadow(result, now_ist().replace(tzinfo=None))
         else:
             rejections.append(result)
 

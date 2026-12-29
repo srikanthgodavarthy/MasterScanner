@@ -20,6 +20,8 @@ from typing import Optional
 import pandas as pd
 
 from utils import db
+from utils import option_analytics as oa
+from utils import option_validation as ov
 
 logger = logging.getLogger(__name__)
 
@@ -78,9 +80,10 @@ class DbStore:
 
     def update(self, plan_id: str, fields: dict) -> None:
         """Only OPEN plans change, so a closed outcome is final."""
+        from psycopg2.extras import Json
         sets = ", ".join(f"{k} = %s" for k in fields)
         db.execute(f"UPDATE {TABLE} SET {sets} WHERE plan_id = %s AND status = 'OPEN'",
-                   [*fields.values(), plan_id])
+                   [*[Json(db.json_safe(v)) if isinstance(v, dict) else v for v in fields.values()], plan_id])
 
 
 def default_store() -> Optional[DbStore]:
@@ -148,6 +151,16 @@ def advance(plan: dict, bars: pd.DataFrame, now: datetime) -> dict:
     return {"t1_hit_at": t1}
 
 
+def _live_greeks(plan: dict, premium: float, bars: pd.DataFrame, now: datetime) -> Optional[dict]:
+    """Greeks at the latest index close and bid, for portfolio exposure."""
+    if bars is None or bars.empty:
+        return None
+    spot, strike = float(bars["close"].iloc[-1]), float(plan["contract"]["strike"])
+    years, is_call = oa.years_to_expiry(plan.get("expiry"), now), plan["direction"] == "CE"
+    iv = oa.implied_vol(premium, spot, strike, years, is_call) if years else None
+    return {**oa.bs_greeks(spot, strike, years, iv, is_call), "spot": spot} if iv else None
+
+
 def sync_index(index: str, res: dict, bars: pd.DataFrame, chain_rows: list, load_chain, now: datetime,
                store) -> dict:
     """Advance this index's open plans, then reconcile the fresh signal with what is stored."""
@@ -170,7 +183,16 @@ def sync_index(index: str, res: dict, bars: pd.DataFrame, chain_rows: list, load
             still_open.append(plan)
         if bid is not None:
             change["last_premium"] = bid
+            if bars is not None and not bars.empty and change.get("status") != "CLOSED":
+                row = ov.scalp_forecast(plan, float(bars["close"].iloc[-1]), bid, now)
+                if row:                                              # at most one sample per 5 minutes
+                    ov.log("scalp_forecast", f"{plan['plan_id']}|{now.hour:02d}{now.minute // 5 * 5:02d}", now, row)
+            live = _live_greeks(plan, bid, bars, now)
+            if live:
+                change["contract"] = {**plan["contract"], "live": live}
         store.update(plan["plan_id"], change)
+        spot = None if bars is None or bars.empty else float(bars["close"].iloc[-1])
+        ov.reconcile_scalp_plan({**plan, **change}, bid, spot, now)
 
     if res.get("status") != "SIGNAL":
         return res
@@ -197,4 +219,5 @@ def sync_index(index: str, res: dict, bars: pd.DataFrame, chain_rows: list, load
             "time_stop": pd.Timestamp(res["time_stop"]).to_pydatetime(), "seen_at": now,
             "contract": res["contract"], "levels": res["levels"], "last_premium": res.get("current_premium"),
         })
+        ov.capture_scalp(store.get(pid))                    # pending until touched or closed
     return res
