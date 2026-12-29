@@ -5893,9 +5893,10 @@ def _render_filled_positions(options: dict, key: str) -> None:
                         ref = opt[2] if side == "BUY" else opt[1]
                         if not pa.record_fill(pos, labels[pos], side, int(qty), float(price),
                                               now_ist().replace(tzinfo=None), order_id, fill_id, ref):
-                            st.info("Already recorded; nothing added.")
-                            st.stop()
-                        st.rerun()
+                            st.info("Already recorded; nothing added. A second identical fill on this order "
+                                    "needs its own trade id.")
+                        else:
+                            st.rerun()
                     except ValueError as exc:
                         st.error(str(exc))
             rows = []
@@ -5949,7 +5950,8 @@ def _render_option_analytics(dore_rows: list) -> None:
                 st.caption("Recommendations without fills (not positions): " + ", ".join(book["unfilled"]))
             if rows:
                 st.dataframe(pd.DataFrame(rows), hide_index=True, use_container_width=True)
-                st.caption("Model estimates, not calibrated; IV is on a trading-day clock. The spread shown is a comparison only.")
+                st.caption("Model estimates, not calibrated; IV is on a trading-day clock. This screen has no realised or "
+                           "forecast volatility: it uses implied only. The spread shown is a comparison only.")
     except Exception:
         logger.exception("[scanner] option analytics failed (non-fatal)")
         st.caption("Option analytics unavailable.")
@@ -6255,7 +6257,9 @@ def _index_scalp_table_html(results: dict, as_of=None) -> str:
             rich = f" · {an['rich_pct']:+.0f}% vs ATM IV" if an.get("rich_pct") is not None else ""
             entry_sub += _sub(f"IV {an['iv']:.1f}{rich} · Exec {an['exec_grade']}")
             if an.get("forecast_vol") is not None:
+                from utils.option_analytics import describe_forecast
                 entry_sub += _sub(f"Vol realised {an['realised_vol']:.1f} · forecast {an['forecast_vol']:.1f}")
+                entry_sub += _sub(describe_forecast(an))
             if an.get("rr_net_model") is not None:
                 rr_c += _sub(f"Model net R:R {an['rr_net_model']:.2f} (not a filter)"
                              if not DEFAULT_SETTINGS.model_gates_enabled else f"Model net R:R {an['rr_net_model']:.2f}")

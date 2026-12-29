@@ -218,3 +218,11 @@ def test_portfolio_uses_the_open_filled_quantity(fills, units):
 def test_filled_but_inactive_counts_and_unknown_positions_are_reported():
     out = _book([_row(status="WAITING")], {"k": 75, "gone": 50})
     assert out["n_plans"] == 1 and out["unpriced"] == ["gone"]
+
+
+def test_forecast_vol_is_described_as_an_untuned_blend():
+    an = _plan(Settings()).analytics
+    assert oa.describe_forecast(an) == "untuned blend 40% realised / 60% implied"
+    assert oa.describe_forecast({"vol_source": "implied_only"}).startswith("implied only")
+    one, five = (oa.forecast_vol(0.1, 0.14, 8 / 252, oa.VolForecastConfig(horizon_sessions=h)) for h in (1, 5))
+    assert one["sigma"] == five["sigma"]                      # the stated limitation: horizon does not move it

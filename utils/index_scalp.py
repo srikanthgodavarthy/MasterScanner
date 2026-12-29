@@ -746,6 +746,7 @@ def _model_projection(index, direction, contract, entry, bid, ask, stop_pts, t1_
     analytics = {
         "iv": round(iv * 100, 2), "implied_vol": round(iv * 100, 2), "realised_vol": round(realised * 100, 2),
         "forecast_vol": round(fc["sigma"] * 100, 2), "vol_source": fc["source"], "vol_flags": fc["flags"],
+        "vol_weights": [fc["w_realised"], fc["w_implied"]], "vol_near_expiry": fc["near_expiry"],
         "forward": round(fwd, 2), "atm_iv": round(atm * 100, 2) if atm else None,
         "rich_pct": round((mid / fair - 1) * 100, 1) if fair and fair > 0.5 else None,
         "greeks": {n: round(v, 6) for n, v in oa.bs_greeks(fwd, k, years, iv, is_call).items()},

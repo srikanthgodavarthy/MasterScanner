@@ -246,6 +246,20 @@ def forecast_vol(realised, implied, years_to_expiry: float, cfg: VolForecastConf
             "near_expiry": near, "horizon_years": sessions_to_years(cfg.horizon_sessions), "flags": flags}
 
 
+def describe_forecast(an: dict) -> str:
+    """Plain label for how a stored forecast volatility was built, so it is never read as a fitted forecast."""
+    source = an.get("vol_source")
+    if source == "implied_only":
+        return "implied only (no realised vol)"
+    if source == "realised_only":
+        return "realised only (no implied vol)"
+    w = an.get("vol_weights")
+    if source != "blend" or not w:
+        return "method not recorded"
+    near = ", near expiry" if an.get("vol_near_expiry") else ""
+    return f"untuned blend {w[0]:.0%} realised / {w[1]:.0%} implied{near}"
+
+
 def walk_forward_blend(rows: Sequence[dict], grid: Sequence[float] = (0.0, 0.25, 0.5, 0.75, 1.0), min_train: int = 30,
                        outcome_lag: int = 1) -> dict:
     """Walk-forward check of the realised/implied blend weight. `rows` are chronological dicts

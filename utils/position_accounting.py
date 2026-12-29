@@ -56,7 +56,7 @@ def account(fills: list, bid: Optional[float] = None) -> dict:
     """FIFO position from fills in time order. `bid` marks the open quantity (what it could be sold for).
     Buy charges travel with their units: realised_net carries only the charges of what was sold.
     Raises ValueError when a sell exceeds the quantity held (long options only)."""
-    fills = sorted(fills, key=lambda f: f["filled_at"])
+    fills = sorted(fills, key=lambda f: (f["filled_at"], f["side"] != "BUY"))     # same instant: buys first
     lots, realised, sold_costs, paid = [], 0.0, 0.0, 0.0
     for f, cost in zip(fills, allocate_charges(fills)):
         qty, price = int(f["qty"]), float(f["price"])
@@ -128,15 +128,26 @@ def check_new_fill(existing: list, new: dict) -> str:
 
 def record_fill(position_id: str, label: str, side: str, qty: int, price: float, at: datetime,
                 order_id: str, fill_id: str = "", ref_price: Optional[float] = None) -> bool:
-    """True when stored, False when it was already recorded."""
+    """True when stored, False when this exact fill was already recorded.
+
+    Check and insert are ONE transaction holding advisory locks on the position, order and fill ids, so two
+    concurrent submissions cannot both pass the duplicate or oversell checks. Safe to retry after any error."""
+    from psycopg2.extras import RealDictCursor
     order_id = (order_id or "").strip()
     if not order_id:
         raise ValueError("Order id is required")
     new = {"fill_id": (fill_id or "").strip() or derived_fill_id(order_id, side, qty, price), "order_id": order_id,
            "position_id": position_id, "label": label, "side": side, "qty": int(qty), "price": float(price),
            "ref_price": ref_price, "filled_at": at}
-    if check_new_fill(load_fills(), new) == "duplicate":
-        return False
-    db.execute(f"INSERT INTO option_trade_fills ({', '.join(new)}) VALUES ({', '.join(['%s'] * len(new))}) "
-               f"ON CONFLICT (fill_id) DO NOTHING", list(new.values()))
+    with db.connection() as conn, conn.cursor(cursor_factory=RealDictCursor) as cur:
+        # sorted, so every writer takes the locks in the same order
+        for key in sorted({f"fill:{new['fill_id']}", f"order:{order_id}", f"position:{position_id}"}):
+            cur.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))", (key,))
+        cur.execute("SELECT * FROM option_trade_fills WHERE position_id = %s OR order_id = %s OR fill_id = %s "
+                    "ORDER BY filled_at, fill_id", (position_id, order_id, new["fill_id"]))
+        existing = [dict(r, price=float(r["price"])) for r in cur.fetchall()]
+        if check_new_fill(existing, new) == "duplicate":
+            return False
+        cur.execute(f"INSERT INTO option_trade_fills ({', '.join(new)}) VALUES ({', '.join(['%s'] * len(new))})",
+                    list(new.values()))
     return True

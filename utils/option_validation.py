@@ -12,6 +12,8 @@ from utils import option_analytics as oa
 
 logger = logging.getLogger(__name__)
 MIN_SAMPLE = 30
+PROMPT_MIN = 10                                       # a quote later than this after a touch is not that touch's
+_LEVELS = (("T1", "t1_est", "t1"), ("SL", "stop_est", "stop"), ("T2", "t2_est", "t2"))
 
 VALIDATION_SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS option_validation_log (
@@ -57,7 +59,8 @@ def records(kind: str) -> list:
 def status_counts(rows: list) -> dict:
     done = sum(1 for r in rows if r.get("completed_at"))
     return {"pending": len(rows) - done, "completed": done,
-            "unavailable": sum(1 for r in rows if (r.get("outcome") or {}).get("unavailable"))}
+            "unavailable": sum(1 for r in rows if (r.get("outcome") or {}).get("unavailable")),
+            "not_reached": sum(1 for r in rows if (r.get("outcome") or {}).get("not_reached"))}
 
 
 def scalp_forecast(plan: dict, spot: float, bid: float, now: datetime):
@@ -74,6 +77,69 @@ def scalp_forecast(plan: dict, spot: float, bid: float, now: datetime):
     delta_only = entry + lv["premium"]["delta_used"] * move * (1 if is_call else -1)
     return {"predicted": round(max(predicted, 0.0), 2), "delta_only": round(delta_only, 2), "observed": bid,
             "elapsed_min": round(elapsed * oa.YEAR_MIN, 1)}
+
+
+def capture_scalp(plan: dict) -> None:
+    """Pending records for a scalp plan, built from the STORED plan so a failed write can be repeated: one
+    probability prediction and one premium forecast per level (T1, SL, T2). Idempotent."""
+    lv = plan.get("levels") or {}
+    an, pr, idx = lv.get("analytics"), lv.get("premium") or {}, lv.get("index") or {}
+    if not an:
+        return
+    from utils.index_scalp import DEFAULT_SETTINGS
+    pid, at, entry = plan["plan_id"], plan["seen_at"], pr["entry"]
+    log("scalp_prediction", pid, at, {
+        **{k: an.get(k) for k in ("p_t1", "p_sl", "realised_vol", "implied_vol", "forecast_vol")},
+        "entry": entry, "stop_est": pr.get("stop_est"), "t1_est": pr.get("t1_est")})
+    sign = 1.0 if plan["direction"] == "CE" else -1.0
+    for name, est, level in _LEVELS:
+        if pr.get(est) is None or idx.get(level) is None:
+            continue
+        simple = entry + pr["delta_used"] * (idx[level] - idx["ref"]) * sign
+        if name == "SL":
+            simple = max(simple, entry * (1.0 - DEFAULT_SETTINGS.max_loss_pct))
+        log("scalp_premium", f"{pid}|{name}", at, {"level": name, "forecast": pr[est],
+                                                   "delta_only": round(max(simple, 0.0), 2), "index_level": idx[level]})
+
+
+def reconcile_scalp_plan(plan: dict, bid, spot, now: datetime) -> None:
+    """Complete whatever the plan's current state settles. Safe to call on every tick.
+
+    A level touched: the observed bid is kept if seen within PROMPT_MIN of the touch bar's close, else
+    "unavailable"; with no quote yet it stays pending. A closed plan marks untouched levels "not_reached"."""
+    pid, closed = plan["plan_id"], plan.get("status") == "CLOSED"
+    reason = plan.get("closed_reason")
+    if closed:
+        unknown = plan.get("result_r") is None
+        complete("scalp_prediction", pid, now, {"unavailable": True} if unknown else {
+            "t1_hit": plan.get("t1_hit_at") is not None, "reason": reason, "result_r": plan["result_r"],
+            "exit_premium": plan.get("exit_premium")})
+    for name, _, _ in _LEVELS:
+        key = f"{pid}|{name}"
+        at = plan.get("t1_hit_at") if name == "T1" else plan.get("closed_at") if reason == name else None
+        if at is None:
+            if closed:                                    # a TIME exit with no bars cannot say what was touched
+                complete("scalp_premium", key, now, {"unavailable": True, "why": "exit unknown"}
+                         if plan.get("result_r") is None else {"not_reached": True, "closed_reason": reason})
+            continue
+        lag = (now - at).total_seconds() / 60.0
+        # SL / T2 end the plan: its stored exit_premium is the prompt quote taken then
+        stored = plan.get("exit_premium") if name != "T1" else None
+        if stored is not None:
+            complete("scalp_premium", key, now, {"observed": float(stored)})
+        elif lag <= PROMPT_MIN and bid:
+            model = scalp_forecast(plan, spot, bid, now) if spot else None
+            complete("scalp_premium", key, now, {"observed": bid, "lag_min": round(lag, 1),
+                                                 "repriced": model and model["predicted"]})
+        elif lag > PROMPT_MIN:
+            complete("scalp_premium", key, now, {"unavailable": True, "why": "no quote near the touch"})
+
+
+def sweep_scalp(store, now: datetime) -> None:
+    """Recover anything a failed write or a stopped app left behind (run by scripts/validate_options.py)."""
+    for plan in store.load_open() + store.load_closed(500):
+        capture_scalp(plan)
+        reconcile_scalp_plan(plan, None, None, now)
 
 
 def reconcile_dore(now: datetime, price_fn, hold_sessions: int = 2) -> dict:
@@ -147,6 +213,22 @@ def forecast_error(rows: list) -> dict:
         if errs:
             out[name] = {"bias_pct": round(sum(errs) / len(errs), 2),
                          "mae_pct": round(sum(map(abs, errs)) / len(errs), 2)}
+    return out
+
+
+def premium_forecast(rows: list) -> dict:
+    """Premium forecast made at entry against the bid observed when that index level was touched, per level.
+    Errors in % of the observed bid; positive bias = forecast too high. Levels never reached are only counted."""
+    out = {**status_counts(rows), "by_level": {}}
+    for name, _, _ in _LEVELS:
+        seen = [r for r in rows if r["payload"]["level"] == name and (r.get("outcome") or {}).get("observed")]
+        level = _enough(len(seen))
+        for field in ("forecast", "delta_only"):
+            errs = [(r["payload"][field] / r["outcome"]["observed"] - 1) * 100 for r in seen]
+            if errs:
+                level[field] = {"bias_pct": round(sum(errs) / len(errs), 2),
+                                "mae_pct": round(sum(map(abs, errs)) / len(errs), 2)}
+        out["by_level"][name] = level
     return out
 
 

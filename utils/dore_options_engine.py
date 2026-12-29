@@ -3342,7 +3342,8 @@ def _greek_inputs(sig, chain, rv, settings) -> Optional[dict]:
                                horizon_sessions=settings.option_analytics_hold_sessions)
     fc = oa.forecast_vol(rv, implied, years, cfg)
     return {"spot": spot, "target": move, "stop": atr, "years": years, "horizon": horizon, "sigma": fc["sigma"],
-            "realised": rv, "atm_implied": implied, "vol_source": fc["source"], "vol_flags": fc["flags"]}
+            "realised": rv, "atm_implied": implied, "vol_source": fc["source"], "vol_flags": fc["flags"],
+            "vol_weights": [fc["w_realised"], fc["w_implied"]], "vol_near_expiry": fc["near_expiry"]}
 
 
 def _now_ist_naive():
@@ -3358,7 +3359,7 @@ def _greek_report(sig, chain, dir_, strike, rv, settings) -> Optional[dict]:
     rep = oa.strike_report(chain.strike_premiums, key, i["spot"], dir_, i["target"], i["stop"],
                            i["years"], i["horizon"], i["sigma"], realised=i["realised"])
     if rep:
-        rep.update(vol_source=i["vol_source"], vol_flags=i["vol_flags"])
+        rep.update({k: i[k] for k in ("vol_source", "vol_flags", "vol_weights", "vol_near_expiry")})
     return rep
 
 
@@ -5467,7 +5468,7 @@ def compute_dore_trade_plan(
             (f"Greek ranking: {_an['ranked_from']} replaced by the higher-EV tier. " if _an["ranked_from"] else "")
             + f"Model (uncalibrated): {_prob}vol implied {_an['implied_vol']:.1f} / realised "
             + (f"{_an['realised_vol']:.1f}" if _an.get("realised_vol") else "n/a")
-            + f" / forecast {_an['forecast_vol']:.1f}, "
+            + f" / forecast {_an['forecast_vol']:.1f} ({oa.describe_forecast(_an)}), "
             + f"execution {_an['exec_grade']}"]
     if _high_iv_route is None:
         return _plan_out

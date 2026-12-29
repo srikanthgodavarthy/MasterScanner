@@ -191,11 +191,8 @@ def sync_index(index: str, res: dict, bars: pd.DataFrame, chain_rows: list, load
             if live:
                 change["contract"] = {**plan["contract"], "live": live}
         store.update(plan["plan_id"], change)
-        if change.get("status") == "CLOSED":
-            outcome = ({"unavailable": True} if change.get("result_r") is None else
-                       {"t1_hit": change.get("t1_hit_at") is not None, "reason": change["closed_reason"],
-                        "result_r": change["result_r"], "exit_premium": change.get("exit_premium")})
-            ov.complete("scalp_prediction", plan["plan_id"], now, outcome)
+        spot = None if bars is None or bars.empty else float(bars["close"].iloc[-1])
+        ov.reconcile_scalp_plan({**plan, **change}, bid, spot, now)
 
     if res.get("status") != "SIGNAL":
         return res
@@ -222,9 +219,5 @@ def sync_index(index: str, res: dict, bars: pd.DataFrame, chain_rows: list, load
             "time_stop": pd.Timestamp(res["time_stop"]).to_pydatetime(), "seen_at": now,
             "contract": res["contract"], "levels": res["levels"], "last_premium": res.get("current_premium"),
         })
-        an, pr = res["levels"].get("analytics"), res["levels"]["premium"]
-        if an:                                              # pending until the plan closes
-            ov.log("scalp_prediction", pid, now, {
-                **{k: an.get(k) for k in ("p_t1", "p_sl", "realised_vol", "implied_vol", "forecast_vol")},
-                "entry": pr["entry"], "stop_est": pr["stop_est"], "t1_est": pr["t1_est"]})
+        ov.capture_scalp(store.get(pid))                    # pending until touched or closed
     return res

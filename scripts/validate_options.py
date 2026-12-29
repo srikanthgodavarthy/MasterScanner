@@ -28,6 +28,8 @@ def main():
         df = uc._fetch_candles(c["instrument_key"], day, day, unit="days", interval="1")
         return None if df.empty else float(df["close"].iloc[-1])
 
+    from utils.index_scalp_persistence import DbStore
+    ov.sweep_scalp(DbStore(), now_ist().replace(tzinfo=None))
     dore_status = ov.reconcile_dore(now_ist().replace(tzinfo=None), price, a.hold_sessions)
     done = [r["outcome"] for r in ov.records("dore_pick") if r.get("outcome") and not r["outcome"].get("unavailable")]
     predictions = ov.records("scalp_prediction")
@@ -40,7 +42,9 @@ def main():
              if o.get("spread_return_pct") is not None and o.get("single_for_spread_pct") is not None]),
         "scalp_predictions": ov.status_counts(predictions),
         "scalp_probability_calibration": ov.calibration(predictions),
-        "scalp_premium_forecast_error": ov.forecast_error([r["payload"] for r in ov.records("scalp_forecast")]),
+        "scalp_premium_forecast_at_entry": ov.premium_forecast(ov.records("scalp_premium")),
+        # uses the index level actually reached: tests the repricing model, not a forecast
+        "scalp_premium_repricing_error": ov.forecast_error([r["payload"] for r in ov.records("scalp_forecast")]),
         "execution_slippage": ov.slippage(pa.load_fills()),
     }, indent=2))
 
