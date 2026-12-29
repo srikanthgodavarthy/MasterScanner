@@ -225,6 +225,14 @@ def _auth_headers() -> dict | None:
 #  INSTRUMENT RESOLUTION
 # ══════════════════════════════════════════════════════════════════
 
+_master_generation = 0      # bumped on every instrument-master download (NSE or BSE)
+
+
+def _note_master_download() -> None:
+    global _master_generation
+    _master_generation += 1
+
+
 @st.cache_data(ttl=86400, show_spinner=False)
 def load_nse_instrument_master() -> pd.DataFrame:
     """Downloads Upstox's NSE instrument master (refreshed daily by
@@ -264,6 +272,7 @@ def load_nse_instrument_master() -> pd.DataFrame:
                         "blank/truncated before; expected tens of thousands of rows for the full "
                         "NSE instrument set. Downstream universes (fo_eligible_symbols(), "
                         "resolve_instrument_key()) will be built from this same undersized data.", len(df))
+    _note_master_download()
     return df
 
 
@@ -306,6 +315,7 @@ def load_bse_instrument_master() -> pd.DataFrame:
         logger.warning("[BSEInstrumentMaster] only %d rows — unexpectedly small for a full BSE "
                         "instrument set. SENSEX futures/options resolution will be built from this "
                         "same undersized data.", len(df))
+    _note_master_download()
     return df
 
 
@@ -2223,7 +2233,52 @@ def _normalize_expiry_value(raw) -> Optional[str]:
     return None
 
 
+# A resolve copies the whole instrument master (twice for an index), and the Index Scalp lane asks every minute.
+# {symbol: (key or None, stored at, IST date, master generation)}
+_FUT_KEY_CACHE: dict = {}
+_FUT_KEY_LOCKS: dict = {}      # one per symbol: concurrent misses resolve once
+_FUT_KEY_TTL_S = 3600.0        # backstop: a cached hit never asks the loader, so cannot see its TTL run out
+_FUT_KEY_MISS_TTL_S = 300.0    # no contract, or the lookup failed
+_clock = time.monotonic
+
+
+def _cached_futures_key(symbol: str) -> Optional[tuple]:
+    """The entry for `symbol` while it is still valid, else None."""
+    from utils.time_utils import now_ist
+    entry = _FUT_KEY_CACHE.get(symbol)
+    if not entry:
+        return None
+    key, at, day, generation = entry
+    ttl = _FUT_KEY_TTL_S if key else _FUT_KEY_MISS_TTL_S
+    fresh = _clock() - at < ttl and day == now_ist().date() and generation == _master_generation
+    return entry if fresh else None
+
+
 def resolve_futures_instrument_key(symbol: str) -> Optional[str]:
+    """Nearest-expiry futures instrument_key for `symbol` (FUTSTK, or FUTIDX for the indices), cached. None when
+    there is no contract or the lookup fails. An entry is dropped when an instrument master is downloaded again,
+    when the IST date changes, or after its TTL (a miss is kept only briefly)."""
+    from utils.time_utils import now_ist
+    name = symbol.upper()
+    entry = _cached_futures_key(name)
+    if entry:
+        return entry[0]
+    with _FUT_KEY_LOCKS.setdefault(name, threading.Lock()):
+        entry = _cached_futures_key(name)                  # another thread may have just resolved it
+        if entry:
+            return entry[0]
+        # read BEFORE resolving: a download during the lookup then costs one extra lookup, never a stale key
+        generation = _master_generation
+        try:
+            key = _resolve_futures_key(symbol)
+        except Exception:                                   # noqa: BLE001 -- remembered as a miss
+            logger.warning("[futures_key] lookup failed for %s", name, exc_info=True)
+            key = None
+        _FUT_KEY_CACHE[name] = (key, _clock(), now_ist().date(), generation)
+        return key
+
+
+def _resolve_futures_key(symbol: str) -> Optional[str]:
     """Nearest-expiry futures instrument_key for `symbol` — FUTSTK for an
     individual stock, FUTIDX for "NIFTY"/"BANKNIFTY"/"SENSEX". None if
     there's no listed futures contract for it (fail-soft, matching every
