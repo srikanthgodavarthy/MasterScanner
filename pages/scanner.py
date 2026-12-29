@@ -6159,7 +6159,7 @@ def _index_scalp_table_html(results: dict, as_of=None) -> str:
         ("≈ SL", est), ("≈ T1", est), ("≈ T2", est),
         ("P&L, Net R:R", "Current bid minus entry ask, per unit, before charges. Net R:R is as at entry, after "
                          "slippage, half the spread on the exit and percentage charges"),
-        ("Exit By", "Anchored to the start of the entry window: a refresh never moves it"),
+        ("Exit By", "60 minutes from the mint time (30 when minted at/after 14:30): a refresh never moves it"),
     ]
     head = "".join((f'<th title="{html.escape(t)}" style="cursor:help;">{h}</th>' if t else f"<th>{h}</th>")
                    for h, t in headers)
@@ -6214,7 +6214,7 @@ def _index_scalp_table_html(results: dict, as_of=None) -> str:
         trend = r.get("trend_since")
         rearmed = trend is not None and r["since"] > trend
         exit_by = ('<span style="font-weight:700;">' + f"{r['time_stop']:%H:%M}" + '</span>'
-                   + _sub(f"from {r['since']:%H:%M} · {int(r.get('age_bars') or 0)} bars"
+                   + _sub(f"from {r.get('entry_seen_at') or r['since']:%H:%M} · signal {int(r.get('age_bars') or 0)} bars"
                           + (f" · trend {trend:%H:%M}" if rearmed else "")))
         spread_txt = f"{spread:.1f}%" if spread is not None else "—"
         seen = r.get("entry_seen_at")
@@ -6270,8 +6270,9 @@ def _index_scalp_table_html(results: dict, as_of=None) -> str:
 
 
 def _index_scalp_plans_html(plans: list, closed: bool) -> str:
-    """Open (closed=False) or recently closed Index Scalp plans. A hit SL / target box is filled green."""
+    """Open (closed=False) or recently closed Index Scalp plans. A hit target box is filled green, a hit SL red."""
     hit_style = ' style="background:rgba(63,185,80,0.28);box-shadow:inset 0 0 0 1px #3fb950;"'
+    sl_style = ' style="background:rgba(248,81,73,0.30);box-shadow:inset 0 0 0 1px #f85149;"'
     def m(v):
         return f"₹{float(v):,.2f}" if v is not None else "—"
 
@@ -6283,20 +6284,28 @@ def _index_scalp_plans_html(plans: list, closed: bool) -> str:
         pr, il = p["levels"]["premium"], p["levels"]["index"]
         entry = pr["entry"]
         px = p.get("exit_premium") if closed else p.get("last_premium")
+        note = ""
+        if closed:
+            if px is not None and p["contract"].get("exit_source") == "candle":
+                note = "traded price"
+            elif px is None and p.get("last_premium") is not None:
+                px, note = p["last_premium"], "last seen bid"
+        note = f'<div style="font-size:11px;color:var(--muted);">{note}</div>' if note else ""
         pnl = "—"
         if px is not None:
             d = px - entry
             col = "#3fb950" if d > 0 else "#f85149" if d < 0 else "#8b949e"
             pnl = f'<span style="color:{col};">{d:+,.2f} ({d / entry * 100:+.2f}%)</span>'
-        marked = set()
+        marked, stopped = set(), set()
         cells = [html.escape(p["index_name"]), f"{p['contract']['strike']:g} {p['direction']}",
-                 f"{p['seen_at']:%d %b %H:%M}", m(entry), m(px), pnl]
+                 f"{p['seen_at']:%d %b %H:%M}", m(entry),
+                 m(px) + (note if closed else ""), pnl]
         if closed:
             r = p.get("result_r")
             reason = p["closed_reason"] + (" (T1 hit)" if p.get("t1_hit_at")
                                            and p["closed_reason"] not in ("T1", "T2") else "")
             if p["closed_reason"] in ("SL", "T1", "T2") or p.get("t1_hit_at"):
-                marked.add(len(cells) + 1)                  # the Reason box
+                (stopped if p["closed_reason"] == "SL" else marked).add(len(cells) + 1)   # the Reason box
             cells += [f"{p['closed_at']:%H:%M}", html.escape(reason), f"{r:+.2f}R" if r is not None else "—"]
         else:
             for key, level in (("stop_est", "stop"), ("t1_est", "t1"), ("t2_est", "t2")):
@@ -6311,7 +6320,7 @@ def _index_scalp_plans_html(plans: list, closed: bool) -> str:
                              f'INDEX {il[level]:,.0f}{tag}{hit}</div>')
             cells.append(f"{p['time_stop']:%H:%M}")
         rows.append('<tr class="ap-row">' + "".join(
-            f"<td{hit_style if i in marked else ''}>{c}</td>" for i, c in enumerate(cells)) + "</tr>")
+            f"<td{sl_style if i in stopped else hit_style if i in marked else ''}>{c}</td>" for i, c in enumerate(cells)) + "</tr>")
     head = "".join(f"<th>{h}</th>" for h in heads)
     body = "".join(rows) or f'<tr class="ap-row"><td colspan="{len(heads)}">None</td></tr>'
     return (f'<div style="overflow-x:auto;"><table class="ap-table"><thead><tr>{head}</tr></thead>'
@@ -6349,7 +6358,7 @@ def _index_scalp_panel():
         from utils.time_utils import is_market_hours_ist, now_ist
         st.markdown("#### ⚡ Index Scalp — NIFTY · BANKNIFTY · SENSEX")
         if not (is_trading_day(ist_today()) and is_market_hours_ist()):
-            st.caption("Market closed — intraday scalp signals run 09:30–14:45 IST on trading days.")
+            st.caption("Market closed — intraday scalp signals run 09:30–15:00 IST on trading days.")
             _index_scalp_history()
             return
         from utils.index_scalp import cached_index_scalps
