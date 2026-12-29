@@ -8,7 +8,9 @@
 * Nothing observed before the plan was first seen can trigger it. The bar already forming at that moment counts
   only by its CLOSE (its high / low may predate entry), so a touch-and-reverse inside the rest of that bar is
   missed. A stop found that way is scored at the close.
-* Premiums are bids observed by the app, not fills. An exit found more than 10 minutes late has no exit bid.
+* Premiums are bids observed by the app, not fills. When no bid is seen within 10 minutes of the close, the
+  exit price is the contract's last TRADE at the close time (1-minute candle), marked contract.exit_source =
+  "candle" and never used as an observed bid in validation.
 * Table: INDEX_SCALP_SCHEMA_SQL (run once on Neon). Without it the lane still works, without persistence.
 """
 from __future__ import annotations
@@ -67,6 +69,13 @@ class DbStore:
     def load_closed(self, limit: int = 30) -> list:
         return self._rows(f"SELECT * FROM {TABLE} WHERE status = 'CLOSED' ORDER BY closed_at DESC LIMIT %s", (limit,))
 
+    def fill_exit(self, plan_id: str, premium: float, contract: dict) -> None:
+        """Fill a MISSING exit price of a closed plan; a recorded one is never overwritten."""
+        from psycopg2.extras import Json
+        db.execute(f"UPDATE {TABLE} SET exit_premium = %s, contract = %s "
+                   f"WHERE plan_id = %s AND status = 'CLOSED' AND exit_premium IS NULL",
+                   [premium, Json(db.json_safe(contract)), plan_id])
+
     def get(self, plan_id: str) -> Optional[dict]:
         rows = self._rows(f"SELECT * FROM {TABLE} WHERE plan_id = %s", (plan_id,))
         return rows[0] if rows else None
@@ -106,6 +115,25 @@ def bid_for(chain_rows: list, strike: float, direction: str) -> Optional[float]:
     return None
 
 
+def candle_price(instrument_key: Optional[str], at: datetime) -> Optional[float]:
+    """Last traded price of the contract in the 5 minutes up to `at`, from today's 1-minute candles (today's
+    session only, so an older plan cannot be priced). None on any failure."""
+    if not instrument_key:
+        return None
+    try:
+        from utils import upstox_client as uc
+        bars = uc._fetch_intraday_candles(instrument_key, unit="minutes", interval="1")
+        if bars.empty:
+            return None
+        end = pd.Timestamp(at)
+        sel = bars[(bars.index >= end - _BAR) & (bars.index < end)].sort_index()
+        px = float(sel["close"].iloc[-1]) if not sel.empty else 0.0
+        return px if px > 0 else None
+    except Exception:                                           # noqa: BLE001 -- a price is optional
+        logger.warning("[index_scalp] no candle price for %s", instrument_key, exc_info=True)
+        return None
+
+
 def advance(plan: dict, bars: pd.DataFrame, now: datetime) -> dict:
     """Changes to an OPEN plan given the index bars completed by `now`. Recomputed from the entry each time, so a
     missed refresh or a restart cannot skip a stop or target (the first, partly pre-entry bar is read by its
@@ -118,7 +146,7 @@ def advance(plan: dict, bars: pd.DataFrame, now: datetime) -> dict:
     if bars is None or bars.empty:
         sel = pd.DataFrame()
     else:
-        sel = bars[(bars.index >= start) & (bars.index < deadline) & (bars.index + _BAR <= now)].sort_index()
+        sel = bars[(bars.index >= start) & (bars.index + _BAR <= deadline) & (bars.index + _BAR <= now)].sort_index()
 
     def closed(reason, index_px, at):
         r = None
@@ -144,7 +172,7 @@ def advance(plan: dict, bars: pd.DataFrame, now: datetime) -> dict:
         elif (hi >= lv["t2"]) if ce else (lo <= lv["t2"]):
             return closed("T2", lv["t2"], end)
     if now >= deadline:
-        complete = not sel.empty and sel.index[-1] + _BAR >= deadline
+        complete = not sel.empty and sel.index[-1] + _BAR >= deadline.floor("5min")
         stale = now >= deadline + timedelta(minutes=30) and (not sel.empty or now.date() > deadline.date())
         if complete or stale:
             return closed("TIME", float(sel["close"].iloc[-1]) if not sel.empty else None, deadline)
@@ -162,9 +190,10 @@ def _live_greeks(plan: dict, premium: float, bars: pd.DataFrame, now: datetime) 
 
 
 def sync_index(index: str, res: dict, bars: pd.DataFrame, chain_rows: list, load_chain, now: datetime,
-               store) -> dict:
+               store, price_at=None, settings=None) -> dict:
     """Advance this index's open plans, then reconcile the fresh signal with what is stored."""
-    from utils.index_scalp import anchor_entry
+    from utils.index_scalp import DEFAULT_SETTINGS, anchor_entry
+    price_at, settings = price_at or candle_price, settings or DEFAULT_SETTINGS
 
     still_open = []
     for plan in [p for p in store.load_open() if p["index_name"] == index]:
@@ -178,7 +207,12 @@ def sync_index(index: str, res: dict, bars: pd.DataFrame, chain_rows: list, load
         bid = bid_for(chain_rows, plan["contract"]["strike"], plan["direction"]) if same_expiry else None
         if change.get("status") == "CLOSED":
             prompt = now - change["closed_at"] <= timedelta(minutes=10)
-            change["exit_premium"] = bid if prompt else None
+            px, source = (bid, "bid") if prompt and bid is not None else (None, "candle")
+            if px is None:
+                px = price_at(plan["contract"].get("instrument_key"), change["closed_at"])
+            change["exit_premium"] = px
+            if px is not None:
+                change["contract"] = {**plan["contract"], "exit_source": source}
         else:
             still_open.append(plan)
         if bid is not None:
@@ -188,11 +222,18 @@ def sync_index(index: str, res: dict, bars: pd.DataFrame, chain_rows: list, load
                 if row:                                              # at most one sample per 5 minutes
                     ov.log("scalp_forecast", f"{plan['plan_id']}|{now.hour:02d}{now.minute // 5 * 5:02d}", now, row)
             live = _live_greeks(plan, bid, bars, now)
-            if live:
+            if live and change.get("status") != "CLOSED":
                 change["contract"] = {**plan["contract"], "live": live}
         store.update(plan["plan_id"], change)
         spot = None if bars is None or bars.empty else float(bars["close"].iloc[-1])
         ov.reconcile_scalp_plan({**plan, **change}, bid, spot, now)
+
+    # today's closed plans still without an exit price (e.g. the candle fetch was refused): try again
+    for p in store.load_closed(30):
+        if p["index_name"] == index and p.get("exit_premium") is None and p["closed_at"].date() == now.date():
+            px = price_at(p["contract"].get("instrument_key"), p["closed_at"])
+            if px is not None:
+                store.fill_exit(p["plan_id"], px, {**p["contract"], "exit_source": "candle"})
 
     if res.get("status") != "SIGNAL":
         return res
@@ -210,8 +251,9 @@ def sync_index(index: str, res: dict, bars: pd.DataFrame, chain_rows: list, load
     anchors = {}
     if stored:
         anchors[(index, res["since"], res["direction"], res.get("expiry"))] = {
-            "contract": stored["contract"], "levels": stored["levels"], "seen_at": stored["seen_at"]}
-    anchor_entry(res, chain_rows, now, anchors)
+            "contract": stored["contract"], "levels": stored["levels"], "seen_at": stored["seen_at"],
+            "time_stop": stored["time_stop"]}
+    anchor_entry(res, chain_rows, now, anchors, settings)
     if not stored:
         store.mint({
             "plan_id": pid, "index_name": index, "direction": res["direction"], "expiry": res.get("expiry"),

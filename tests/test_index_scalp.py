@@ -184,8 +184,8 @@ def test_flat_chop_has_no_signal_with_reason():
 def test_before_opening_range_after_window_stale_and_few_bars():
     td = _day(-4.0, 2)
     assert "opening range" in sc.evaluate_direction(_series(td), _series(td), _close(td))["blocked"]
-    td = _day(-4.0, 66)
-    assert "Entry window closed" in sc.evaluate_direction(_series(td), _series(td), _now(14, 50))["blocked"]
+    td = _day(-4.0, 69)
+    assert "Entry window closed" in sc.evaluate_direction(_series(td), _series(td), _now(15, 5))["blocked"]
     td = _day(-4.0, 20)
     assert "Stale" in sc.evaluate_direction(_series(td), _series(td), _now(11, 30))["blocked"]
     td = _day(-4.0, 5)

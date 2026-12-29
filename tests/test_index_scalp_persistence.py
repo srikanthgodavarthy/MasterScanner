@@ -18,6 +18,14 @@ class MemoryStore:
     def load_open(self):
         return [copy.deepcopy(r) for r in self.rows.values() if r["status"] == "OPEN"]
 
+    def load_closed(self, limit=30):
+        return [copy.deepcopy(r) for r in self.rows.values() if r["status"] == "CLOSED"][:limit]
+
+    def fill_exit(self, pid, premium, contract):
+        r = self.rows[pid]
+        if r["status"] == "CLOSED" and r.get("exit_premium") is None:
+            r.update(exit_premium=premium, contract=contract)
+
     def get(self, pid):
         return copy.deepcopy(self.rows.get(pid))
 
@@ -106,3 +114,46 @@ def test_prices_from_before_entry_cannot_trigger_a_plan(direction, sign, t2):
     full = ps.advance(plan, bar(later, 100.0), later + BAR)          # a bar wholly after entry: full range
     assert full["closed_reason"] == "SL" and full["result_r"] == -1.0
 
+
+
+def test_trade_slot_runs_from_mint_time_and_shortens_late():
+    day = datetime(2026, 12, 29)
+    assert sc.slot_end(day.replace(hour=12, minute=16, second=40)) == day.replace(hour=13, minute=16)
+    assert sc.slot_end(day.replace(hour=14, minute=29)) == day.replace(hour=15, minute=29)
+    assert sc.slot_end(day.replace(hour=14, minute=30)) == day.replace(hour=15, minute=0)
+    assert sc.slot_end(day.replace(hour=15, minute=0)) == day.replace(hour=15, minute=30)
+    td, now, res, rows = _setup()
+    store = MemoryStore()
+    out = _sync(store, res, _series(td), rows, now)
+    assert out["time_stop"] == sc.slot_end(now) == store.load_open()[0]["time_stop"]
+
+
+def test_time_stop_off_a_bar_boundary_closes_on_the_last_bar_inside_it():
+    plan = {"seen_at": datetime(2026, 12, 22, 10, 2), "time_stop": datetime(2026, 12, 22, 11, 2),
+            "direction": "CE", "t1_hit_at": None,
+            "levels": {"index": {"ref": 100.0, "stop": 90.0, "stop_pts": 10.0, "t1": 115.0, "t2": 130.0}}}
+    inside = _bar(pd.Timestamp("2026-12-22 10:55"), 99.0, 101.0)
+    after = _bar(pd.Timestamp("2026-12-22 11:00"), 50.0, 101.0)          # ends after the slot: ignored
+    out = ps.advance(plan, pd.concat([inside, after]), datetime(2026, 12, 22, 11, 5))
+    assert out["closed_reason"] == "TIME" and out["closed_at"] == plan["time_stop"]
+
+
+def test_exit_without_a_bid_uses_the_traded_price_and_is_backfilled():
+    td, now, res, rows = _setup()
+    store = MemoryStore()
+    _sync(store, res, _series(td), rows, now)
+    lv = res["levels"]["index"]
+    hit = _bar(pd.Timestamp(now), lv["t2"] - 1, lv["ref"])                # PE: low reaches T2
+
+    def sync(price, at):
+        return ps.sync_index("NIFTY", {"status": "NO_SIGNAL"}, hit, [], lambda: ([], None, None), at, store,
+                             price_at=lambda key, when: price)
+    sync(None, now + BAR)
+    plan = next(iter(store.rows.values()))
+    assert plan["closed_reason"] == "T2" and plan["exit_premium"] is None
+    assert "last seen bid" in scanner._index_scalp_plans_html([plan], closed=True)
+    sync(123.45, now + 2 * BAR)
+    plan = next(iter(store.rows.values()))
+    assert plan["exit_premium"] == 123.45 and plan["contract"]["exit_source"] == "candle"
+    html = scanner._index_scalp_plans_html([plan], closed=True)
+    assert "₹123.45" in html and "traded price" in html

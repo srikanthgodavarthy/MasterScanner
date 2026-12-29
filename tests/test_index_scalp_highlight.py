@@ -3,6 +3,7 @@ from datetime import datetime
 from pages import scanner
 
 FILL = "rgba(63,185,80,0.28)"
+RED = "rgba(248,81,73,0.30)"
 
 
 def _plan(**kw):
@@ -22,6 +23,8 @@ def test_open_plan_marks_only_a_hit_t1():
 
 
 def test_closed_plan_marks_reason_on_sl_or_target():
-    for reason in ("SL", "T1", "T2"):
+    sl = scanner._index_scalp_plans_html([_plan(closed_reason="SL")], closed=True)
+    assert sl.count(RED) == 1 and FILL not in sl
+    for reason in ("T1", "T2"):
         assert scanner._index_scalp_plans_html([_plan(closed_reason=reason)], closed=True).count(FILL) == 1
     assert FILL not in scanner._index_scalp_plans_html([_plan()], closed=True)

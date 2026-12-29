@@ -13,7 +13,7 @@ CONVENTIONS (stated so the numbers can be audited)
     is at the next open; if that open is already past a level, the exit is at the fill (0R), never a phantom gain
     or loss. R = (exit - entry) / planned stop distance, so a stop-out is not always exactly -1.0.
   * When T2 is unavailable the "T2" policy exits at T1, as a live plan does.
-  * Exit at the first of stop / target / the signal's own time stop (the close of the last bar before the
+  * Exit at the first of stop / target / the trade's time stop, slot_end(decision time) (the close of the last bar before the
     deadline). If a bar's range touches both the stop and a target, the STOP is assumed first (conservative).
   * Two exit policies are reported side by side: "T1" (take everything at T1) and "T2" (run to T2). R is measured
     in planned stop-distances. `cost_r` subtracts a flat friction (in R) from every trade.
@@ -35,7 +35,7 @@ import pandas as pd
 
 from utils import index_scalp as sc
 from utils.index_scalp import (BAR, CE, DEFAULT_SETTINGS, PE, ScalpSettings, _today, apply_fvg_target_cap,
-                               evaluate_direction)
+                               evaluate_direction, slot_end)
 
 
 FVG_FIELDS = ("formed", "age_bars", "age_sessions", "gap_width", "remaining_width", "fill_pct", "distance_atr")
@@ -70,7 +70,7 @@ def _simulate(bars: pd.DataFrame, sign: float, entry: float, stop_pts: float, t1
         if beyond == "T2":
             out_t2, r_t2 = "T2", 0.0
     for ts, b in bars.iterrows():
-        if ts >= deadline or (out_t1 is not None and (out_t2 is not None or t2 is None)):
+        if ts + BAR > deadline or (out_t1 is not None and (out_t2 is not None or t2 is None)):
             break
         held += 1
         hi, lo = float(b["high"]), float(b["low"])
@@ -128,7 +128,7 @@ def replay_day(index: str, idx_df: pd.DataFrame, fut_df: Optional[pd.DataFrame],
         sign = 1.0 if dr["direction"] == CE else -1.0
         entry = float(today["open"].iloc[k + 1])
         sim = _simulate(today.iloc[k + 1:], sign, entry, lv["stop_dist"], lv["t1_dist"], lv["t2_dist"],
-                        dr["time_stop"], levels=(lv["stop"], lv["t1"], lv["t2"]))
+                        slot_end(now, S), levels=(lv["stop"], lv["t1"], lv["t2"]))
         sim["r_t1"] -= cost_r
         sim["r_t2"] -= cost_r
         trades.append({"index": index, "day": day, "direction": dr["direction"], "since": dr["since"],

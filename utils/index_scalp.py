@@ -36,12 +36,14 @@ SIGNAL STATE MACHINE (explicit, so "since", "age" and "reversals" mean one thing
       signal runs. The chop guard uses reversals, not streaks.
 
 ENTRY WINDOWS AND THE TIME STOP -- anchored, never extended by a refresh
+    [2026-12-29] The window decides when a signal may be minted. The minted TRADE has its own time stop,
+    slot_end(mint time): 60 minutes, or 30 when minted at/after 14:30, never past 15:30.
     A running trend is offered as a fresh entry only inside an ENTRY WINDOW. A window opens on the first qualifying
     bar of a signal that could be acted on (`since`; never earlier than the first bar closing at/after
     earliest_entry, while `trend_since` keeps the true start of the trend) and re-opens inside a continuing trend after a PULLBACK: a bar whose
     range touches EMA9 against the trend (PE: high >= EMA9; CE: low <= EMA9) followed by a qualifying bar closing
     back beyond EMA9 in the trend direction, at least rearm_min_bars after the previous window opened. `since` is
-    the start of the CURRENT window; the time stop is min(hard_exit, since + time_stop_bars x 5 min), derived from
+    the start of the CURRENT window; the window ends at min(hard_exit, since + time_stop_bars x 5 min), derived from
     the completed bars alone, so refreshing cannot move it. When a window has run out and no pullback has
     re-armed the trend, the lane says so instead of offering a stale entry.
 
@@ -112,10 +114,14 @@ class ScalpSettings:
     futures_max_basis_pct: float = 2.5
     # -- timing (IST)
     earliest_entry: time = time(9, 30)
-    last_entry: time = time(14, 45)
+    last_entry: time = time(15, 0)           # [2026-12-29, SG request] was 14:45
     last_entry_expiry_day: time = time(14, 15)
-    time_stop_bars: int = 12           # 60 minutes from the start of the entry window
-    hard_exit: time = time(15, 15)
+    time_stop_bars: int = 12           # ENTRY WINDOW length: 60 minutes from its start
+    # [2026-12-29, SG request] the TRADE slot runs from the mint time, not from the window start
+    trade_minutes: int = 60
+    late_trade_from: time = time(14, 30)     # minted at/after this: the shorter slot
+    late_trade_minutes: int = 30
+    hard_exit: time = time(15, 30)           # continuous trading end (all stocks, from 2026-12-07)
     # -- fair value gaps: an unfilled opposing 5m FVG caps the targets
     fvg_filter: bool = True
     fvg_min_gap_atr: float = 0.10      # smaller gaps are noise
@@ -184,6 +190,13 @@ class ScalpSettings:
 
 
 DEFAULT_SETTINGS = ScalpSettings()
+
+
+def slot_end(minted_at: datetime, S: ScalpSettings = DEFAULT_SETTINGS) -> datetime:
+    """Time stop of a trade minted at `minted_at` (whole minutes), never past hard_exit."""
+    start = pd.Timestamp(minted_at).to_pydatetime().replace(second=0, microsecond=0)
+    minutes = S.late_trade_minutes if start.time() >= S.late_trade_from else S.trade_minutes
+    return min(datetime.combine(start.date(), S.hard_exit), start + timedelta(minutes=minutes))
 
 
 # ══════════════════════════════════════════════════════════════════
@@ -899,7 +912,7 @@ def evaluate_index(index: str, idx_df: pd.DataFrame, fut_df: Optional[pd.DataFra
         res.update(reason=why, direction=dr["direction"])
         return res
     levels, why = build_levels(dr["direction"], dr["close"], dr["atr"], contract, S, index, dr["fvg"],
-                               dict(_pricing(rows, expiry, dr, now, idx_df), lot_size=lot_size))
+                               dict(_pricing(rows, expiry, dict(dr, time_stop=slot_end(now, S)), now, idx_df), lot_size=lot_size))
     if levels is None:
         res.update(reason=why, direction=dr["direction"])
         return res
@@ -918,7 +931,8 @@ def evaluate_index(index: str, idx_df: pd.DataFrame, fut_df: Optional[pd.DataFra
 _ENTRY_ANCHORS: dict = {}       # in memory: shared by sessions of one process, lost on restart
 
 
-def anchor_entry(res: dict, chain_rows: list, now: datetime, anchors: dict) -> dict:
+def anchor_entry(res: dict, chain_rows: list, now: datetime, anchors: dict,
+                 settings: ScalpSettings = DEFAULT_SETTINGS) -> dict:
     """For a SIGNAL, reuse the strike, entry ask and levels first seen for this window, and mark it at that
     strike's current BID (what it could be sold for). P&L is per unit, before charges. Not a fill record."""
     for k in [k for k in anchors if k[1].date() != now.date()]:
@@ -937,6 +951,7 @@ def anchor_entry(res: dict, chain_rows: list, now: datetime, anchors: dict) -> d
     entry = a["levels"]["premium"]["entry"]
     pnl = round(bid - entry, 2) if bid is not None else None
     res.update(contract=dict(a["contract"]), levels=copy.deepcopy(a["levels"]), entry_seen_at=a["seen_at"],
+               time_stop=a.get("time_stop") or slot_end(a["seen_at"], settings),
                current_premium=bid, pnl=pnl,
                pnl_pct=round(pnl / entry * 100.0, 2) if pnl is not None else None)
     return res
@@ -1043,12 +1058,13 @@ def compute_index_scalps(now: Optional[datetime] = None,
                 res = evaluate_index(index, idx_df, fut_df, _capture, now, settings, lots.get(index))
                 if store is not None:
                     try:
-                        out[index] = persist.sync_index(index, res, idx_df, seen, load, now, store)
+                        out[index] = persist.sync_index(index, res, idx_df, seen, load, now, store,
+                                                        settings=settings)
                         continue
                     except Exception:                           # noqa: BLE001 -- e.g. table not created
                         logger.exception("[index_scalp] %s persistence failed", index)
                         res["persistence_error"] = True
-                out[index] = anchor_entry(res, seen, now, _ENTRY_ANCHORS)
+                out[index] = anchor_entry(res, seen, now, _ENTRY_ANCHORS, settings)
             except Exception:                                    # noqa: BLE001
                 logger.exception("[index_scalp] %s failed (non-fatal)", index)
                 out[index] = {"index": index, "status": "NO_SIGNAL", "reason": "Error -- see logs", "as_of": now}

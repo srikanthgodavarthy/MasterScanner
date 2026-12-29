@@ -109,6 +109,8 @@ def reconcile_scalp_plan(plan: dict, bid, spot, now: datetime) -> None:
     "unavailable"; with no quote yet it stays pending. A closed plan marks untouched levels "not_reached"."""
     pid, closed = plan["plan_id"], plan.get("status") == "CLOSED"
     reason = plan.get("closed_reason")
+    if (plan.get("contract") or {}).get("exit_source") == "candle":       # a traded price, not an observed bid
+        plan = {**plan, "exit_premium": None}
     if closed:
         unknown = plan.get("result_r") is None
         complete("scalp_prediction", pid, now, {"unavailable": True} if unknown else {
