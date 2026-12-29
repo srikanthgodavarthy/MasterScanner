@@ -12,6 +12,16 @@ from utils import position_accounting as pa
 from utils.dore_options_engine import DoreOptionsSettings, _greek_primary
 
 
+@pytest.fixture(autouse=True)
+def _isolated_skew_state():
+    """compute_dore_trade_plan records intraday skew in process-wide state (utils.iv_intraday_store). Without this reset the
+    plans built here leak a skew history into later test modules (test_dore_gamma_blast failed only when run after this one)."""
+    from utils import iv_intraday_store
+    iv_intraday_store.reset()
+    yield
+    iv_intraday_store.reset()
+
+
 def test_implied_vol_round_trip_and_bad_price():
     p = oa.bs_price(25000, 25100, 5 / 252, 0.13, True)
     assert oa.implied_vol(p, 25000, 25100, 5 / 252, True) == pytest.approx(0.13)
