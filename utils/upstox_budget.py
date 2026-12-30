@@ -69,6 +69,15 @@ def current_priority() -> str:
     return _priority.get()
 
 
+_tracker: ContextVar[Optional[dict]] = ContextVar("upstox_tracker", default=None)
+
+
+def _track(kind: str, tag: str) -> None:
+    t = _tracker.get()
+    if t is not None:
+        t[kind][tag or "-"] += 1
+
+
 class UpstoxBudget:
     def __init__(self):
         self._lock = threading.Lock()
@@ -114,6 +123,21 @@ class UpstoxBudget:
         return wait
 
     # ── public API ───────────────────────────────────────────────────────
+    @contextlib.contextmanager
+    def track(self):
+        """Count, by tag, what the budget actually did for calls made inside this block (same thread):
+        granted, refused (never sent), rate_limited (real 429s) and retries (sent without a new slot)."""
+        counts = {k: Counter() for k in ("granted", "refused", "rate_limited", "retries")}
+        token = _tracker.set(counts)
+        try:
+            yield counts
+        finally:
+            _tracker.reset(token)
+
+    def note_retry(self, tag: str = ""):
+        """A request re-sent on a slot already granted (telemetry only; windows are unchanged)."""
+        _track("retries", tag)
+
     def acquire(self, tag: str = "", priority: Optional[str] = None, max_wait: Optional[float] = None) -> bool:
         """Reserve one request. Blocks up to `max_wait` seconds (default 15 critical / 6 bulk); returns False
         if it could not be granted in time (the caller must NOT send the request)."""
@@ -127,11 +151,13 @@ class UpstoxBudget:
                 self._prune(now)
                 if priority != "critical" and now < self._bulk_block_until:
                     self._denied[tag or "-"] += 1
+                    _track("refused", tag)
                     return False
                 wait = self._needed_wait(now, priority)
                 if wait <= 0.0:
                     self._ts.append(now)
                     self._tags.append(tag or "-")
+                    _track("granted", tag)
                     self._maybe_log(now)
                     return True
                 if now + wait > deadline:
@@ -139,6 +165,7 @@ class UpstoxBudget:
                         # refuse the rest of this bulk burst immediately instead of queueing behind it
                         self._bulk_block_until = now + min(wait, 60.0)
                     self._denied[tag or "-"] += 1
+                    _track("refused", tag)
                     self._maybe_log(now)
                     return False
             time.sleep(min(wait, 0.5))
@@ -148,6 +175,7 @@ class UpstoxBudget:
         with self._lock:
             now = time.monotonic()
             self._n429 += 1
+            _track("rate_limited", tag)
             if now - self._last_429 > 120.0:
                 self._cooldown_s = 0.0
             self._last_429 = now

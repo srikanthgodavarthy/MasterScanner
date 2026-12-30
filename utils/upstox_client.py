@@ -1234,6 +1234,8 @@ def _get_option_chain_with_retry(instrument_key: str, expiry: str) -> Optional[l
             if not _BUDGET.acquire("option_chain"):
                 logger.info("Upstox request budget full -- option chain %s skipped (not sent)", instrument_key)
                 return None
+        if attempt > 1:
+            _BUDGET.note_retry("option_chain")
         t0 = time.monotonic()
         try:
             resp = requests.get(

@@ -6375,6 +6375,73 @@ def _index_scalp_fragment():
     _index_scalp_panel()
 
 
+def _stock_scalp_frame(plans: list, closed: bool) -> "pd.DataFrame":
+    """Stored Stock Scalp PAPER plans as a display table. Pure."""
+    rows = []
+    for p in plans:
+        u, m = p.get("underlying") or {}, p.get("meta") or {}
+        entry = p["entry_premium"]
+        risk = entry - p["stop_premium"]
+        row = {
+            "Symbol": p["symbol"], "Dir": p["direction"], "Signal": f"{p['signal_at']:%d %b %H:%M}",
+            "Votes": f"{abs(m.get('score') or 0)}/4", "Underlying": u.get("entry"), "VWAP": u.get("vwap"),
+            "Contract": f"{p['strike']:g} {p['direction']}", "Expiry": p["expiry"],
+            "Delta": p.get("delta"), "IV": p.get("iv"), "Qty": p["qty"], "Entry": entry,
+            "SL": p["stop_premium"], "T1": p["t1_premium"], "T2": p.get("t2_premium"),
+            "R:R (net)": m.get("rr_net"), "R:R (T1)": round((p["t1_premium"] - entry) / risk, 2) if risk > 0 else None,
+            "Planned risk ₹": p["risk_amount"],
+        }
+        if closed:
+            row.update({"Status": p.get("closed_reason"), "Exit": p.get("exit_premium"),
+                        "Gross ₹": p.get("gross_pnl"), "Net ₹": p.get("net_pnl"),
+                        "Closed": f"{p['closed_at']:%d %b %H:%M}"})
+        else:
+            warn = m.get("warning")
+            row.update({"Status": "T1 hit, stop at entry" if p.get("t1_hit_at") else "OPEN",
+                        "Bid": p.get("last_premium"),
+                        "Quoted": f"{p['last_quote_at']:%H:%M}" if p.get("last_quote_at") else "—",
+                        "Note": warn or ""})
+        rows.append(row)
+    return pd.DataFrame(rows)
+
+
+@st.fragment(run_every=_FO_SCAN_REFRESH_SECS)
+def _stock_scalp_fragment():
+    """Stock Scalp (paper) lane. Reads stored plans only -- the page itself makes no Upstox calls for it."""
+    try:
+        from utils.stock_scalp import stock_scalp_enabled
+        from utils.stock_scalp_persistence import default_store, performance
+        st.markdown("#### 🧪 Stock Scalp — stock options (paper)")
+        if not stock_scalp_enabled():
+            st.caption("New Stock Scalp scanning is off (STOCK_SCALP_ENABLED). Open trades are still monitored.")
+        store = default_store()
+        if store is None:
+            st.caption("Stock Scalp needs the database.")
+            return
+        open_plans, closed = store.load_open(), store.load_closed(200)
+        if open_plans:
+            st.dataframe(_stock_scalp_frame(open_plans, False), hide_index=True, use_container_width=True)
+        else:
+            st.caption("No open Stock Scalp trades.")
+        with st.expander("Stock Scalp performance (paper, last 200 closed)", expanded=False):
+            if not closed:
+                st.caption("No closed trades yet.")
+                return
+            r = performance(closed)
+            cols = st.columns(5)
+            cols[0].metric("Closed", r["closed"])
+            cols[1].metric("Win rate", "—" if r["win_rate"] is None else f"{r['win_rate']}%")
+            cols[2].metric("Gross P&L", f"₹{r['gross_pnl']:,.0f}")
+            cols[3].metric("Net P&L", f"₹{r['net_pnl']:,.0f}")
+            cols[4].metric("Profit factor", "—" if r["profit_factor"] is None else r["profit_factor"])
+            if r["unpriced"]:
+                st.caption(f"{r['unpriced']} exit(s) had no usable quote and are left out of P&L.")
+            st.dataframe(_stock_scalp_frame(closed, True), hide_index=True, use_container_width=True)
+    except Exception:
+        logger.exception("[scanner] Stock Scalp panel failed to render (non-fatal)")
+        st.caption("Stock Scalp is unavailable (is the stock_scalp_plans table created? details are in the log).")
+
+
 @st.fragment(run_every=_FO_SCAN_REFRESH_SECS)
 def _dore_options_panel():
     """
@@ -6414,6 +6481,12 @@ def _dore_options_panel():
 
     st.markdown('<div class="ti-panel-title" style="margin-top:0.6rem;">🎯 DORE OPTIONS ENGINE</div>',
                 unsafe_allow_html=True)
+
+    from utils.dore_settings import dore_auto_enabled
+    if not dore_auto_enabled():
+        st.warning("DORE AUTO-SCAN OFF — Existing plans are retained but not automatically monitored or updated.")
+        st.caption("Any scan rows, premiums or triggers below are from the last run and are not live. "
+                   "Do not trade from them. Manual run: scripts/run_dore.py")
 
     # [2026-08-21] Market-hours short-circuit — same fix as
     # pages/dashboard.py's _market_intelligence_fragment() /
@@ -6779,6 +6852,7 @@ def render(settings: dict | None = None):
     # _scan_df_for_page being non-empty). See utils.dore_fo_screener
     # docstring.
     _index_scalp_fragment()      # [2026-12-22] intraday index scalp lane, above the swing DORE section
+    _stock_scalp_fragment()      # [2026-12-30] single-stock option scalp (paper)
     _dore_options_panel()
 
 

@@ -112,6 +112,7 @@ import traceback
 
 import pandas as pd
 
+from utils.dore_settings import dore_auto_enabled
 from utils.time_utils import now_ist
 
 logger = logging.getLogger("scan_worker")
@@ -503,6 +504,17 @@ def _index_scalp_compute():
     return cached_index_scalps()
 
 
+# -- Stock Scalp (paper) -- two jobs on two threads, so discovery never delays open-trade checks
+def _stock_scalp_scan_compute():
+    from utils.stock_scalp import scan
+    return scan()
+
+
+def _stock_scalp_monitor_compute():
+    from utils.stock_scalp import monitor
+    return monitor()
+
+
 # JOBS covers only the single-call jobs that run through the generic
 # _run_loop. live_scanner is intentionally NOT here — it runs via
 # _run_live_scanner_loop on its own dedicated thread (see main() and
@@ -541,7 +553,14 @@ JOBS = [
     ("dore_live_state",     "dore_live_state",     60,  _dore_live_state_compute,     _dore_live_state_payload),
     ("index_scalp",         None,                  60,  _index_scalp_compute,         None),
     # ("index_dore",          "index_dore",          60,  _index_dore_compute,          _index_dore_payload),
+    ("stock_scalp_monitor", None,                  60,  _stock_scalp_monitor_compute, None),
+    ("stock_scalp",         None,                 300,  _stock_scalp_scan_compute,    None),
 ]
+
+# [2026-12-30] DORE auto-scan switch. Off: no Stage 2 job at all (its snapshot and OPEN plans are left
+# as they are); Stage 1 is gated inside the live_scanner loop and DORE pruning inside the retention loop.
+if not dore_auto_enabled():
+    JOBS = [j for j in JOBS if j[0] != "dore_live_state"]
 
 
 
@@ -726,28 +745,30 @@ def _run_retention_loop(interval_secs: int = RETENTION_INTERVAL_SECS,
             # audit to have no retention at all; see prune_scan_snapshot_tables()'s
             # docstring.
             results.update(prune_scan_snapshot_tables())
-            # [Egress/RAM fix, 2026-08-06] dore_oi_baseline/dore_premium_history
-            # previously had no retention at all — see
-            # prune_oi_and_premium_history()'s docstring.
-            results.update(prune_oi_and_premium_history())
-            # [IV history, 2026-09-10, SG request] dore_iv_history keeps
-            # up to ~400 calendar days per symbol (utils.iv_history_store's
-            # rank/percentile window plus slack) — needs the same
-            # periodic prune the OI/premium tables above get, or it grows
-            # unbounded across every symbol DORE has ever shortlisted.
-            _n = prune_iv_history()
-            if _n is not None:
-                results["dore_iv_history"] = _n
-            # [2026-09-23, SG request] dore_options_plans keeps every
-            # CLOSED plan forever (no retention before this) — age
-            # those off DORE_CLOSED_PLAN_RETENTION_DAYS (90; was 5 until
-            # 2026-11-17, too short to learn from) after they closed, same hourly tick as
-            # the other prune_* calls above. See prune_closed_dore_
-            # options_plans()'s docstring for why this is safe (only
-            # ever deletes terminal CLOSED rows, gated on closed_at).
-            _n2 = prune_closed_dore_options_plans()
-            if _n2 is not None:
-                results["dore_options_plans"] = _n2
+            # [2026-12-30] DORE records are kept untouched while the auto-scan is off.
+            if dore_auto_enabled():
+                # [Egress/RAM fix, 2026-08-06] dore_oi_baseline/dore_premium_history
+                # previously had no retention at all — see
+                # prune_oi_and_premium_history()'s docstring.
+                results.update(prune_oi_and_premium_history())
+                # [IV history, 2026-09-10, SG request] dore_iv_history keeps
+                # up to ~400 calendar days per symbol (utils.iv_history_store's
+                # rank/percentile window plus slack) — needs the same
+                # periodic prune the OI/premium tables above get, or it grows
+                # unbounded across every symbol DORE has ever shortlisted.
+                _n = prune_iv_history()
+                if _n is not None:
+                    results["dore_iv_history"] = _n
+                # [2026-09-23, SG request] dore_options_plans keeps every
+                # CLOSED plan forever (no retention before this) — age
+                # those off DORE_CLOSED_PLAN_RETENTION_DAYS (90; was 5 until
+                # 2026-11-17, too short to learn from) after they closed, same hourly tick as
+                # the other prune_* calls above. See prune_closed_dore_
+                # options_plans()'s docstring for why this is safe (only
+                # ever deletes terminal CLOSED rows, gated on closed_at).
+                _n2 = prune_closed_dore_options_plans()
+                if _n2 is not None:
+                    results["dore_options_plans"] = _n2
             logger.info("[retention] pruned snapshot tables: %s", results)
         except Exception:
             logger.exception("[retention] prune_all_snapshots failed (non-fatal — retrying next cycle)")
@@ -1203,7 +1224,7 @@ def _run_live_scanner_loop(interval_secs: int = LIVE_SCANNER_INTERVAL_SECS,
             # in-line with the batch loop, deliberately — not its own
             # scheduler/thread — which is the whole point of the
             # integration (see module docstring's Cadence section).
-            if batch_i == _dore_trigger_batch_i:
+            if batch_i == _dore_trigger_batch_i and dore_auto_enabled():
                 # [Explicit lifetime scoping, 2026-08-17] Same issue as
                 # df_raw/df_batch above, on a longer fuse: this `if` only
                 # executes ONCE per 5-minute cycle, but `dore_result` and

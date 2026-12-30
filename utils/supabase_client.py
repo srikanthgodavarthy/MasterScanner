@@ -2923,6 +2923,8 @@ ALTER TABLE portfolio_positions ADD COLUMN IF NOT EXISTS add_reason text;
 # Split/bonus adjustment log (utils/corporate_actions.py also creates it lazily).
 from utils.index_scalp_persistence import INDEX_SCALP_SCHEMA_SQL as _INDEX_SCALP_DDL
 SCHEMA_SQL += _INDEX_SCALP_DDL
+from utils.stock_scalp_persistence import STOCK_SCALP_SCHEMA_SQL as _STOCK_SCALP_DDL
+SCHEMA_SQL += _STOCK_SCALP_DDL
 from utils.option_validation import VALIDATION_SCHEMA_SQL as _OPT_VAL_DDL
 from utils.position_accounting import FILLS_SCHEMA_SQL as _FILLS_DDL
 SCHEMA_SQL += _OPT_VAL_DDL + _FILLS_DDL

@@ -38,6 +38,18 @@ a first-class stage in this revision), not folded back into Trend.
 
 from __future__ import annotations
 from dataclasses import dataclass, fields, asdict
+import os
+
+# [2026-12-30] Master switch for AUTOMATIC DORE execution (Stage 1, Stage 2 and DORE retention).
+# Override with the environment variable DORE_AUTO_ENABLED=true. Manual runs: scripts/run_dore.py.
+DORE_AUTO_ENABLED = False
+
+
+def dore_auto_enabled() -> bool:
+    raw = os.environ.get("DORE_AUTO_ENABLED")
+    if raw is None:
+        return DORE_AUTO_ENABLED
+    return raw.strip().lower() in ("1", "true", "yes", "on")
 
 
 # ══════════════════════════════════════════════════════════════════
