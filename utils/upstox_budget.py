@@ -22,6 +22,8 @@ WHAT
   ends in seconds with partial data, not 26 waves of 11 seconds of retries. Callers already treat a missing
   symbol as "fall back / try next cycle".
 * A global cool-down after any real 429: every caller pauses, with doubling length (5s, 10s, 20s ... 60s).
+* The windows and the 429 cool-down are shared by all processes through Postgres
+  (utils.upstox_budget_shared); without a database they are per process.
 * A one-line usage log every minute, by tag, so the next log shows the real call counts.
 
 Tune with environment variables: UPSTOX_BUDGET_PER_SEC / _PER_MIN / _PER_30MIN, UPSTOX_BUDGET_BULK_FRACTION.
@@ -37,6 +39,8 @@ import time
 from collections import Counter
 from contextvars import ContextVar
 from typing import Optional
+
+from utils.upstox_budget_shared import SharedLedger
 
 logger = logging.getLogger(__name__)
 
@@ -79,7 +83,8 @@ def _track(kind: str, tag: str) -> None:
 
 
 class UpstoxBudget:
-    def __init__(self):
+    def __init__(self, shared: Optional[SharedLedger] = None):
+        self._shared = shared
         self._lock = threading.Lock()
         self._ts: list[float] = []          # timestamps of granted calls, ascending
         self._tags: list[str] = []          # tag of each granted call (parallel to _ts)
@@ -110,10 +115,8 @@ class UpstoxBudget:
 
     def _needed_wait(self, now: float, priority: str) -> float:
         """Seconds until one more call fits every window (0 = fits now)."""
-        frac = 1.0 if priority == "critical" else self.bulk_fraction
         wait = max(0.0, self._cooldown_until - now)
-        for window, cap in self.caps.items():
-            limit = max(1, int(cap * frac))
+        for window, limit in self._limits(priority).items():
             start = bisect.bisect_left(self._ts, now - window)
             in_window = len(self._ts) - start
             if in_window >= limit:
@@ -121,6 +124,16 @@ class UpstoxBudget:
                 oldest = self._ts[start + (in_window - limit)]
                 wait = max(wait, oldest + window - now)
         return wait
+
+    def _limits(self, priority: str) -> dict:
+        frac = 1.0 if priority == "critical" else self.bulk_fraction
+        return {window: max(1, int(cap * frac)) for window, cap in self.caps.items()}
+
+    def _grant(self, now: float, tag: str):
+        bisect.insort(self._ts, now)
+        self._tags.insert(bisect.bisect_right(self._ts, now) - 1, tag or "-")
+        _track("granted", tag)
+        self._maybe_log(now)
 
     # ── public API ───────────────────────────────────────────────────────
     @contextlib.contextmanager
@@ -154,12 +167,21 @@ class UpstoxBudget:
                     _track("refused", tag)
                     return False
                 wait = self._needed_wait(now, priority)
-                if wait <= 0.0:
-                    self._ts.append(now)
-                    self._tags.append(tag or "-")
-                    _track("granted", tag)
-                    self._maybe_log(now)
+                shared = self._shared if self._shared is not None and self._shared.available() else None
+                if wait <= 0.0 and shared is None:
+                    self._grant(now, tag)
                     return True
+            if wait <= 0.0:
+                # ask the cross-process ledger outside the local lock (it is a database round trip)
+                wait = shared.reserve(tag, self._limits(priority))
+                if wait is None:
+                    continue                                  # ledger down: decide on local windows
+                if wait <= 0.0:
+                    with self._lock:
+                        self._grant(time.monotonic(), tag)
+                    return True
+            with self._lock:
+                now = time.monotonic()
                 if now + wait > deadline:
                     if priority != "critical":
                         # refuse the rest of this bulk burst immediately instead of queueing behind it
@@ -182,6 +204,8 @@ class UpstoxBudget:
             self._cooldown_s = min(60.0, max(5.0, self._cooldown_s * 2.0))
             self._cooldown_until = max(self._cooldown_until, now + self._cooldown_s)
             logger.warning("[upstox_budget] 429 on %s -> all Upstox calls paused %.0fs", tag or "-", self._cooldown_s)
+        if self._shared is not None:
+            self._shared.note_429()                           # the other processes pause too
 
     def usage(self) -> dict:
         with self._lock:
@@ -208,4 +232,4 @@ class UpstoxBudget:
         self._denied.clear()
 
 
-BUDGET = UpstoxBudget()
+BUDGET = UpstoxBudget(shared=SharedLedger())

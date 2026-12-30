@@ -200,7 +200,8 @@ def test_time_and_square_off_exits():
     assert ss.advance(plan(time_stop=late + timedelta(hours=1)), opt(31, now=late), None, late,
                       S)["closed_reason"] == "SQUARE_OFF"
     tomorrow = NOW + timedelta(days=1)
-    ch = ss.advance(plan(), None, None, tomorrow, S)
+    assert ss.advance(plan(expiry="2027-01-28"), None, None, tomorrow, S) == {}      # live contract: unknown
+    ch = ss.advance(plan(expiry=NOW.date().isoformat()), None, None, tomorrow, S)    # expired contract
     assert ch["closed_reason"] == "UNPRICED" and "net_pnl" not in ch
 
 

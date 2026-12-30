@@ -83,6 +83,8 @@ class DbStore:
 
     def update(self, plan_id: str, fields: dict) -> None:
         """Only OPEN plans change, so a closed outcome is final."""
+        from psycopg2.extras import Json
+        fields = {k: Json(db.json_safe(v)) if isinstance(v, dict) else v for k, v in fields.items()}
         sets = ", ".join(f"{k} = %s" for k in fields)
         db.execute(f"UPDATE {TABLE} SET {sets} WHERE plan_id = %s AND status = 'OPEN'",
                    [*fields.values(), plan_id])

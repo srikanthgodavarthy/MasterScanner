@@ -154,7 +154,12 @@ def _quote_time(value) -> Optional[datetime]:
 LAST_TRADE_FALLBACK_SECS = 60
 
 
-def quote_is_fresh(quote: Optional[dict], now: datetime, max_age_secs: int) -> bool:
+FUTURE_SKEW_SECS = 60        # exit data: tolerate clock skew rather than stop checking stops
+ENTRY_FUTURE_SKEW_SECS = 5   # entry data: a later stamp means a wrong clock or a bad quote
+
+
+def quote_is_fresh(quote: Optional[dict], now: datetime, max_age_secs: int,
+                   future_skew_secs: int = FUTURE_SKEW_SECS) -> bool:
     """False when there is no quote or no readable time on it: an unknown age never confirms anything.
     last_trade_time is used only when `timestamp` is absent (not when it is present but unreadable), and
     then under a limit no looser than LAST_TRADE_FALLBACK_SECS."""
@@ -164,13 +169,17 @@ def quote_is_fresh(quote: Optional[dict], now: datetime, max_age_secs: int) -> b
     if raw in (None, ""):
         raw, limit = quote.get("last_trade_time"), min(max_age_secs, LAST_TRADE_FALLBACK_SECS)
     stamp = _quote_time(raw)
-    return stamp is not None and -60 <= (now - stamp).total_seconds() <= limit
+    return stamp is not None and -future_skew_secs <= (now - stamp).total_seconds() <= limit
 
 
 def underlying_entry_error(quote: Optional[dict], now: datetime, S: "StockScalpSettings") -> Optional[str]:
     """Why this underlying quote is too old to open a trade on, or None. A recent snapshot of a stock that
     has stopped trading is rejected too: last_trade_time, when sent, must be equally recent."""
-    if not quote_is_fresh(quote, now, S.entry_quote_max_age_secs):
+    for field in ("timestamp", "last_trade_time"):
+        stamp = _quote_time((quote or {}).get(field))
+        if stamp is not None and (stamp - now).total_seconds() > ENTRY_FUTURE_SKEW_SECS:
+            return "future-dated underlying quote"
+    if not quote_is_fresh(quote, now, S.entry_quote_max_age_secs, ENTRY_FUTURE_SKEW_SECS):
         return "stale or undated underlying quote"
     if quote.get("last_trade_time") not in (None, ""):
         traded = _quote_time(quote.get("last_trade_time"))
@@ -365,10 +374,11 @@ def daily_budget_left(open_plans: list, closed_today: list, S: StockScalpSetting
 
 
 def evaluate_stock(symbol: str, bars: pd.DataFrame, quote: dict, chain_loader, now: datetime,
-                   S: StockScalpSettings) -> tuple:
-    """(candidate | None, reason). chain_loader() -> (rows, expiry, lot), called only for a live signal."""
+                   S: StockScalpSettings, quoted_at: Optional[datetime] = None) -> tuple:
+    """(candidate | None, reason). chain_loader() -> (rows, expiry, lot), called only for a live signal.
+    quoted_at is when `quote` was received (default now): its age and future skew are judged from then."""
     base = signal_settings(S)
-    why = underlying_entry_error(quote, now, S)
+    why = underlying_entry_error(quote, quoted_at or now, S)
     if why:
         return None, why
     why, stats = stock_filters(quote, bars, now, S)
@@ -479,7 +489,11 @@ def advance(plan: dict, option_q: Optional[dict], under_q: Optional[dict], now: 
         reason = "LATE_CLOSE" if past_day else "SQUARE_OFF" if now.time() >= S.square_off else "TIME"
         return _close(plan, bid, reason, now)
     if past_day:
-        return _close(plan, None, "UNPRICED", now)
+        # retire only when no price can exist (contract expired) or a live quote shows no bid;
+        # a missing or stale quote is unknown, so the plan stays open
+        if (plan.get("expiry") or "9999") < now.date().isoformat() or quote_is_fresh(option_q, now, S.quote_max_age_secs):
+            return _close(plan, None, "UNPRICED", now)
+        return {}
 
     change: dict = {}
     if bid is not None:
@@ -598,7 +612,11 @@ def _shared_usage() -> str:
     """The process-wide budget (every module, not just this one) for the log line."""
     from utils.upstox_budget import BUDGET
     u = BUDGET.usage()
-    return (f"process-wide 60s {u['counts'][60]}/{BUDGET.caps[60]:.0f}, "
+    shared = BUDGET._shared.last if BUDGET._shared is not None else {}
+    if shared:
+        return (f"all processes 60s {shared[60]}/{BUDGET.caps[60]:.0f}, "
+                f"30m {shared[1800]}/{BUDGET.caps[1800]:.0f}, 429s {shared['n429']}")
+    return (f"this process 60s {u['counts'][60]}/{BUDGET.caps[60]:.0f}, "
             f"30m {u['counts'][1800]}/{BUDGET.caps[1800]:.0f}, 429s {u['n429']}")
 
 
@@ -622,12 +640,18 @@ def scan(now: Optional[datetime] = None, settings: Optional[StockScalpSettings] 
     with BUDGET.track() as used:
         try:
             open_plans = store.load_open()                  # raises if the table is missing: no table, no trades
+            blind = sorted(p["symbol"] for p in open_plans if (p.get("meta") or {}).get("unmonitored_since"))
+            if blind:                                       # no new risk while open risk cannot be checked
+                out["paused"] = "quotes unavailable for open plans: " + ", ".join(blind)
+                logger.error("[stock_scalp] new entries paused, %s", out["paused"])
+                return out
             if len(open_plans) >= S.max_open or daily_budget_left(open_plans, store.closed_on(now.date()), S) <= 0:
                 return out
             eligible = uc.fo_eligible_symbols()
             keys = {s: uc.resolve_instrument_key(s) for s in nifty200_symbols(now.date()) if s in eligible}
             keys = {s: k for s, k in keys.items() if k}
             raw = _quotes(list(keys.values()))
+            quoted_at = clock()
             quotes = {s: raw[k] for s, k in keys.items() if k in raw}
             held = {p["symbol"] for p in open_plans}
             for symbol in rank_shortlist(quotes, _live_rows(), S):
@@ -638,12 +662,16 @@ def scan(now: Optional[datetime] = None, settings: Optional[StockScalpSettings] 
                     if bars.empty:
                         out["rejected"][symbol] = "candles unavailable"
                         continue
-                    c, why = evaluate_stock(symbol, bars, quotes[symbol], _chain_loader(symbol, now.date()), now, S)
+                    c, why = evaluate_stock(symbol, bars, quotes[symbol], _chain_loader(symbol, now.date()), now, S,
+                                           quoted_at)
                     if c is None:
                         out["rejected"][symbol] = why
                         continue
                     # re-read: the monitor thread may have closed plans meanwhile
                     open_plans = store.load_open()
+                    if any((p.get("meta") or {}).get("unmonitored_since") for p in open_plans):
+                        out["paused"] = "quotes unavailable for an open plan"
+                        break
                     if len(open_plans) >= S.max_open:
                         break
                     left = daily_budget_left(open_plans, store.closed_on(now.date()), S)
@@ -692,19 +720,25 @@ def monitor(now: Optional[datetime] = None, settings: Optional[StockScalpSetting
         return {"open": 0, "closed": []}
     with critical(), BUDGET.track() as used:
         quotes = _quotes([k for p in plans for k in (p["option_key"], p["underlying_key"])])
-    if used["refused"] or used["rate_limited"]:
-        logger.warning("[stock_scalp] monitor quotes throttled: %s | %s",
-                       {k: dict(v) for k, v in used.items()}, _shared_usage())
-    closed = []
+    closed, blind = [], []
     for p in plans:
         try:
-            change = advance(p, quotes.get(p["option_key"]), quotes.get(p["underlying_key"]), now, S)
+            option_q, under_q = quotes.get(p["option_key"]), quotes.get(p["underlying_key"])
+            meta = dict(p.get("meta") or {})
+            missing = [name for name, q in (("option", option_q), ("underlying", under_q))
+                       if not quote_is_fresh(q, now, S.quote_max_age_secs)]
+            since = meta.pop("unmonitored_since", None)
+            meta.pop("unmonitored_missing", None)
+            if missing:
+                # refused, failed, partial or stale: whatever can still be checked is, and the gap is flagged
+                meta.update(unmonitored_since=since or f"{now:%d %b %H:%M}", unmonitored_missing=missing)
+            change = advance(dict(p, meta=meta), option_q, under_q, now, S)
+            if meta != (p.get("meta") or {}):
+                change.setdefault("meta", meta)
+            if missing and change.get("status") != "CLOSED":
+                blind.append(p["plan_id"])
             if not change:
                 continue
-            if "meta" in change:
-                from psycopg2.extras import Json
-                from utils import db
-                change["meta"] = Json(db.json_safe(change["meta"]))
             store.update(p["plan_id"], change)
             if change.get("status") == "CLOSED":
                 closed.append(p["plan_id"])
@@ -712,4 +746,8 @@ def monitor(now: Optional[datetime] = None, settings: Optional[StockScalpSetting
                             change["exit_premium"], change.get("net_pnl"))
         except Exception:
             logger.exception("[stock_scalp] monitor failed for %s", p.get("plan_id"))
-    return {"open": len(plans) - len(closed), "closed": closed}
+    if blind:
+        logger.error("[stock_scalp] %d open plan(s) NOT fully monitored (quotes denied, partial or stale), retrying "
+                     "next cycle: %s | budget %s | %s", len(blind), blind,
+                     {k: dict(v) for k, v in used.items()}, _shared_usage())
+    return {"open": len(plans) - len(closed), "closed": closed, "unmonitored": blind}

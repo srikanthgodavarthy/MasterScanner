@@ -6397,6 +6397,9 @@ def _stock_scalp_frame(plans: list, closed: bool) -> "pd.DataFrame":
                         "Closed": f"{p['closed_at']:%d %b %H:%M}"})
         else:
             warn = m.get("warning")
+            if m.get("unmonitored_since"):
+                warn = (f"⚠ NOT fully monitored since {m['unmonitored_since']} "
+                        f"(no {', '.join(m.get('unmonitored_missing') or [])} quote)")
             row.update({"Status": "T1 hit, stop at entry" if p.get("t1_hit_at") else "OPEN",
                         "Bid": p.get("last_premium"),
                         "Quoted": f"{p['last_quote_at']:%H:%M}" if p.get("last_quote_at") else "—",

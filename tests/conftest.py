@@ -10,9 +10,12 @@ test that drives a plan through the real TRACKED -> ACTIVE trigger would
 otherwise pass in the morning and fail after 14:30 IST. Tests that care about
 the clock (tests/test_dore_late_entry_cutoff.py) override this themselves.
 """
+import os
 from datetime import datetime
 
 import pytest
+
+os.environ["UPSTOX_BUDGET_SHARED"] = "false"   # tests never touch a real request ledger
 
 
 @pytest.fixture(autouse=True)
