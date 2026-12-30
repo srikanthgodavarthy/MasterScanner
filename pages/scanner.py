@@ -3105,8 +3105,6 @@ def _render_active_plans_table_body(rows_df: pd.DataFrame, df_aug: pd.DataFrame,
     the moment both tabs are mounted at once (Streamlit tabs render all
     of their content up front, not lazily on click).
     """
-    from utils.supabase_client import close_setup_plan_manually
-
     if rows_df.empty:
         st.caption(empty_msg)
         return
@@ -3188,27 +3186,6 @@ def _render_active_plans_table_body(rows_df: pd.DataFrame, df_aug: pd.DataFrame,
         if (settings or {}).get("cv5_shadow_enabled"):
             with st.expander("🧪 CV5 Shadow Breakdown", expanded=False):
                 st.markdown(cv5_table_html(_ap_breakdown_subset), unsafe_allow_html=True)
-
-    # ── Manual exit control ─────────────────────────────────────────
-    closeable = rows_df[rows_df["Status"].isin(["ACTIVE", "T1_HIT"])]
-    with st.expander("🚪 Close a trade manually", expanded=False):
-        if closeable.empty:
-            st.caption("No ACTIVE or T1 Hit trades available to manually close. (WAITING plans resolve on their own via entry trigger or expiry.)")
-        else:
-            sym_choice = st.selectbox(
-                "Trade to close", closeable["Symbol"].tolist(), key=f"ap_close_symbol_{key_suffix}",
-            )
-            reason = st.text_input(
-                "Reason (optional)", value="Manual exit", key=f"ap_close_reason_{key_suffix}",
-            )
-            if st.button("Close trade", key=f"ap_close_btn_{key_suffix}", type="primary"):
-                _row = closeable[closeable["Symbol"] == sym_choice].iloc[0]
-                ok = close_setup_plan_manually(_row["setup_id"], reason=reason or "Manual exit")
-                if ok:
-                    st.success(f"{sym_choice} closed.")
-                    st.rerun()
-                else:
-                    st.error(f"Could not close {sym_choice} — it may already be closed.")
 
 
 def _compute_days_active_safe(first_actionable_date: str) -> int:
@@ -6339,9 +6316,6 @@ def _index_scalp_history():
         if open_plans:
             st.markdown("**Open Scalp Trades**")
             st.markdown(_index_scalp_plans_html(open_plans, closed=False), unsafe_allow_html=True)
-        _render_filled_positions({p["plan_id"]: (f"{p['index_name']} {p['contract']['strike']:g} {p['direction']} "
-                                                 f"{p['seen_at']:%d %b %H:%M}", p.get("last_premium"))
-                                  for p in open_plans}, "scalp")
         with st.expander("🗂️ Recently Closed Scalp Trades — SL · T1 · T2 · Time", expanded=False):
             st.markdown(_index_scalp_plans_html(store.load_closed(30), closed=True), unsafe_allow_html=True)
     except Exception:
@@ -6479,14 +6453,18 @@ def _dore_options_panel():
     scheduler loop — this only removes what pages/scanner.py reads and
     renders from them.
     """
+    from utils.dore_settings import dore_auto_enabled
+    auto_on = dore_auto_enabled()
+    # [2026-12-30] everything DORE sits in one section, folded by default
+    with st.expander("🎯 DORE Options Engine" + ("" if auto_on else " — auto-scan off"), expanded=False):
+        _dore_options_body(auto_on)
+
+
+def _dore_options_body(auto_on: bool) -> None:
     from utils.scan_state import load_snapshot_meta
     from utils.snapshot_cache import get_snapshot
 
-    st.markdown('<div class="ti-panel-title" style="margin-top:0.6rem;">🎯 DORE OPTIONS ENGINE</div>',
-                unsafe_allow_html=True)
-
-    from utils.dore_settings import dore_auto_enabled
-    if not dore_auto_enabled():
+    if not auto_on:
         st.warning("DORE AUTO-SCAN OFF — Existing plans are retained but not automatically monitored or updated.")
         st.caption("Any scan rows, premiums or triggers below are from the last run and are not live. "
                    "Do not trade from them. Manual run: scripts/run_dore.py")
