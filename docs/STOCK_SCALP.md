@@ -27,6 +27,7 @@ index_scalp.build_levels -> sizing -> stock_scalp_plans -> monitor (batch quote)
 | STOCK_SCALP_CAPITAL | 500000 |
 | STOCK_SCALP_RISK_PCT | 0.5 |
 | STOCK_SCALP_DAILY_LOSS_PCT | 1.5 |
+| STOCK_SCALP_MAX_PREMIUM | 15000 |
 Other thresholds: `StockScalpSettings` in utils/stock_scalp.py.
 
 ## Manual DORE

@@ -103,7 +103,8 @@ def test_stale_candles_give_no_signal():
 
 
 def test_costly_contract_fails_the_net_rr_gate():
-    c, why = run_eval(chain_kw=dict(spread=0.9))          # inside the 3% spread filter, too costly to trade
+    c, why = run_eval(chain_kw=dict(spread=0.9),          # inside the 3% spread filter, too costly to trade
+                      settings=ss.StockScalpSettings(max_premium_per_trade=0))
     assert c is None and "R:R" in why
 
 
@@ -275,3 +276,30 @@ def test_disabled_scan_and_closed_market(monkeypatch):
 def test_schema_registered():
     from utils.supabase_client import SCHEMA_SQL
     assert "stock_scalp_plans" in SCHEMA_SQL
+
+
+def test_premium_cap_steps_down_to_an_affordable_strike_or_skips():
+    def row(k, ask):
+        return {"strike_price": k, "put_options": {"market_data": {"ask_price": ask}},
+                "call_options": {"market_data": {"ask_price": 1.0}}}
+    chain = [row(11400, 236.0), row(11600, 345.0)]
+    fits, hidden = ss.affordable_chain(chain, "PE", 50, 15_000)
+    assert hidden == 1 and len(fits) == 2
+    assert fits[0]["put_options"] and fits[1]["put_options"] == {} and fits[1]["call_options"]
+    assert chain[1]["put_options"]                                   # the fetched chain is not modified
+    assert S.max_outlay == 15_000
+    assert ss.StockScalpSettings(max_premium_per_trade=0).max_outlay == 100_000
+
+
+def test_premium_cap_limits_evaluation_and_lots():
+    tight = ss.StockScalpSettings(max_premium_per_trade=1.0)
+    c, why = run_eval(settings=tight)
+    assert c is None and why == "no suitable strike within Rs 1 premium"
+    levels = {"premium": {"entry": 20.0, "stop_est": 19.5}}
+    lots, _, _ = ss.size_position(levels, 500, "ABC", 10_000.0, ix.DEFAULT_SETTINGS, S)
+    assert lots * 500 * 20.0 <= 15_000
+
+
+def test_premium_cap_env(monkeypatch):
+    monkeypatch.setenv("STOCK_SCALP_MAX_PREMIUM", "12000")
+    assert ss.settings_from_env().max_outlay == 12_000

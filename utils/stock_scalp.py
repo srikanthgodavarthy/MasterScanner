@@ -54,6 +54,7 @@ class StockScalpSettings:
     daily_loss_pct: float = 1.5
     max_open: int = 5
     max_premium_outlay_pct: float = 20.0        # one trade's premium as % of capital
+    max_premium_per_trade: float = 15_000.0     # rupee cap on one trade's premium; 0 = no rupee cap
     # -- universe / stock filters
     shortlist: int = 20
     min_price: float = 100.0
@@ -90,6 +91,11 @@ class StockScalpSettings:
         return self.capital * self.risk_per_trade_pct / 100.0
 
     @property
+    def max_outlay(self) -> float:
+        by_pct = self.capital * self.max_premium_outlay_pct / 100.0
+        return min(by_pct, self.max_premium_per_trade) if self.max_premium_per_trade > 0 else by_pct
+
+    @property
     def daily_loss_limit(self) -> float:
         return self.capital * self.daily_loss_pct / 100.0
 
@@ -98,7 +104,8 @@ def settings_from_env() -> StockScalpSettings:
     base = StockScalpSettings()
     return replace(base, capital=_env_num("STOCK_SCALP_CAPITAL", base.capital),
                    risk_per_trade_pct=_env_num("STOCK_SCALP_RISK_PCT", base.risk_per_trade_pct),
-                   daily_loss_pct=_env_num("STOCK_SCALP_DAILY_LOSS_PCT", base.daily_loss_pct))
+                   daily_loss_pct=_env_num("STOCK_SCALP_DAILY_LOSS_PCT", base.daily_loss_pct),
+                   max_premium_per_trade=_env_num("STOCK_SCALP_MAX_PREMIUM", base.max_premium_per_trade))
 
 
 def signal_settings(S: StockScalpSettings) -> ix.ScalpSettings:
@@ -342,6 +349,20 @@ def greeks_error(chain_rows: list, strike: float, direction: str, premium: float
     return "Greeks missing"
 
 
+def affordable_chain(chain_rows: list, direction: str, lot: int, max_outlay: float) -> tuple:
+    """(rows, hidden): the chain with every leg whose one-lot premium exceeds max_outlay blanked, so the
+    contract picker takes the delta closest to its target among strikes that fit. Rows are kept, so the
+    strike window around ATM does not move."""
+    leg = "call_options" if direction == ix.CE else "put_options"
+    out, hidden = [], 0
+    for row in chain_rows:
+        ask = _num(((row.get(leg) or {}).get("market_data") or {}).get("ask_price"))
+        if ask and ask * lot > max_outlay:
+            row, hidden = dict(row, **{leg: {}}), hidden + 1
+        out.append(row)
+    return out, hidden
+
+
 def size_position(levels: dict, lot: int, symbol: str, budget_left: float, base: ix.ScalpSettings,
                   S: StockScalpSettings) -> tuple:
     """(lots, planned risk in rupees, reason). Never rounds up to one lot."""
@@ -354,7 +375,7 @@ def size_position(levels: dict, lot: int, symbol: str, budget_left: float, base:
     if per_lot <= 0:
         return 0, 0.0, "risk per lot cannot be computed"
     lots = int(min(S.risk_per_trade, budget_left) // per_lot)
-    lots = min(lots, int((S.capital * S.max_premium_outlay_pct / 100.0) // (entry * lot)))
+    lots = min(lots, int(S.max_outlay // (entry * lot)))
     if lots < 1:
         if per_lot > S.risk_per_trade:
             return 0, per_lot, f"one lot risks Rs {per_lot:,.0f}, above Rs {S.risk_per_trade:,.0f}"
@@ -400,8 +421,14 @@ def evaluate_stock(symbol: str, bars: pd.DataFrame, quote: dict, chain_loader, n
         return None, "option chain or lot size unavailable"
     C = replace(L, lot_size={symbol: lot}, require_depth=True, min_oi={symbol: S.min_oi_lots * lot},
                 min_volume={symbol: S.min_volume_lots * lot}, min_premium_pct_of_spot=0.0)
-    contract, why = ix.pick_contract(rows, direction, ref, symbol, C)
+    fits, hidden = affordable_chain(rows, direction, int(lot), S.max_outlay)
+    contract, why = ix.pick_contract(fits, direction, ref, symbol, C)
     if contract is None:
+        if hidden:                                  # was it the cap, or would nothing have qualified anyway?
+            contract, why_all = ix.pick_contract(rows, direction, ref, symbol, C)
+            if contract is not None:
+                return None, f"no suitable strike within Rs {S.max_outlay:,.0f} premium"
+            why = why_all
         return None, why
     if (contract.get("ask") or 0) < S.min_option_premium:
         return None, "option premium too low"
