@@ -49,6 +49,8 @@ record_final_outcome() — utils.setup_persistence.advance_lifecycle() and
 
 from __future__ import annotations
 
+import math
+
 import logging
 from datetime import datetime, timezone
 from typing import Optional
@@ -82,17 +84,25 @@ def _parse_iso(ts: str) -> Optional[datetime]:
         return None
 
 
+def _finite(v) -> Optional[float]:
+    """float(v), or None for missing / NaN / inf (numeric columns come back as Decimal, sometimes NaN)."""
+    try:
+        f = float(v)
+    except (TypeError, ValueError):
+        return None
+    return f if math.isfinite(f) else None
+
+
 def _pct_return(entry: Optional[float], current: Optional[float], *, flip: bool = False) -> Optional[float]:
     """Signed % return of `current` vs `entry`. `flip=True` negates the
     raw return so a favorable move always reads positive — see call
     sites for when that applies and, critically, when it must NOT."""
-    if entry in (None, 0) or current is None:
+    entry, current = _finite(entry), _finite(current)
+    if not entry or current is None:
         return None
     # entry/current can arrive as decimal.Decimal (numeric columns read
     # back from Supabase) mixed with float (live quote feed) — Python
     # refuses that arithmetic directly, so normalize both here.
-    entry = float(entry)
-    current = float(current)
     raw = (current - entry) / entry * 100.0
     return -raw if flip else raw
 
@@ -157,8 +167,8 @@ def update_forward_outcome(
 
     running = _load_running(plan_key, source) or {}
     prior_fired = set(running.get("checkpoints_fired") or [])
-    mfe = running.get("mfe_pct")
-    mae = running.get("mae_pct")
+    mfe = _finite(running.get("mfe_pct"))
+    mae = _finite(running.get("mae_pct"))
     # MFE/MAE tracked on whichever return series is available — premium
     # return for DORE (the option is the tradable instrument), underlying
     # return for Live Scanner (no separate premium leg).
