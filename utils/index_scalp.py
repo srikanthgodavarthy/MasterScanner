@@ -1067,13 +1067,31 @@ def compute_index_scalps(now: Optional[datetime] = None,
     return out
 
 
+BAR_SETTLE = timedelta(seconds=5)      # [2026-12-31] wait this long after a 5m close for the feed to publish it
+
+
+def bar_slot(now: datetime) -> datetime:
+    """Changes BAR_SETTLE after every 5-minute close."""
+    t = now - BAR_SETTLE
+    return t.replace(minute=t.minute - t.minute % 5, second=0, microsecond=0)
+
+
+def seconds_to_next_bar(now: datetime) -> float:
+    return (bar_slot(now) + BAR + BAR_SETTLE - now).total_seconds()
+
+
 try:
     import streamlit as st
 
-    @st.cache_data(ttl=60, show_spinner=False)
-    def cached_index_scalps() -> dict:
-        """One computation per minute no matter how many browser sessions are open."""
+    @st.cache_data(ttl=60, max_entries=2, show_spinner=False)
+    def _cached_for_slot(slot: datetime) -> dict:
         return compute_index_scalps()
+
+    def cached_index_scalps() -> dict:
+        """One computation per minute no matter how many browser sessions are open; a newly closed
+        5-minute bar is never served from the previous bar's result."""
+        from utils.time_utils import now_ist
+        return _cached_for_slot(bar_slot(now_ist()))
 except Exception:                      # pragma: no cover
     def cached_index_scalps() -> dict:
         return compute_index_scalps()

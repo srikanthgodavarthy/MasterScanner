@@ -384,7 +384,11 @@ def _run_loop(name: str, section: str, interval_secs: int, compute_fn, to_payloa
                 raw = compute_fn()
             if section is None:
                 # Job persists its own state; no snapshot to write.
-                time.sleep(max(1.0, interval_secs - (time.time() - started)))
+                delay = interval_secs - (time.time() - started)
+                if name == "index_scalp":          # also run just after each 5-minute bar closes
+                    from utils.index_scalp import seconds_to_next_bar
+                    delay = min(delay, seconds_to_next_bar(now_ist()))
+                time.sleep(max(1.0, delay))
                 continue
             payload, row_count = to_payload(raw)
             scan_id = save_snapshot(section, payload=payload, row_count=row_count, status="completed")
