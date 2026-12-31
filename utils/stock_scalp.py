@@ -53,6 +53,8 @@ class StockScalpSettings:
     risk_per_trade_pct: float = 0.5
     daily_loss_pct: float = 1.5
     max_open: int = 5
+    max_open_per_direction: int = 3             # open CE (or PE) trades at once; 0 = no limit
+    max_open_per_sector: int = 2                # same sector AND direction; 0 = no limit
     max_premium_outlay_pct: float = 20.0        # one trade's premium as % of capital
     max_premium_per_trade: float = 15_000.0     # rupee cap on one trade's premium; 0 = no rupee cap
     # -- universe / stock filters
@@ -104,6 +106,8 @@ def settings_from_env() -> StockScalpSettings:
     base = StockScalpSettings()
     return replace(base, capital=_env_num("STOCK_SCALP_CAPITAL", base.capital),
                    risk_per_trade_pct=_env_num("STOCK_SCALP_RISK_PCT", base.risk_per_trade_pct),
+                   max_open_per_direction=int(_env_num("STOCK_SCALP_MAX_PER_DIRECTION", base.max_open_per_direction)),
+                   max_open_per_sector=int(_env_num("STOCK_SCALP_MAX_PER_SECTOR", base.max_open_per_sector)),
                    daily_loss_pct=_env_num("STOCK_SCALP_DAILY_LOSS_PCT", base.daily_loss_pct),
                    max_premium_per_trade=_env_num("STOCK_SCALP_MAX_PREMIUM", base.max_premium_per_trade))
 
@@ -392,6 +396,19 @@ def daily_budget_left(open_plans: list, closed_today: list, S: StockScalpSetting
     # an unpriced exit counts as its full planned risk
     at_risk += sum(p["risk_amount"] for p in closed_today if p.get("net_pnl") is None)
     return S.daily_loss_limit - max(0.0, -realised) - at_risk
+
+
+def concentration_reason(symbol: str, direction: str, open_plans: list, S: StockScalpSettings) -> Optional[str]:
+    """Why another `direction` trade on `symbol` would crowd the book, or None."""
+    from utils.sector_map import DEFAULT_SECTOR, get_sector
+    same = [p for p in open_plans if p["direction"] == direction]
+    if S.max_open_per_direction and len(same) >= S.max_open_per_direction:
+        return f"direction limit: {len(same)} {direction} trades already open"
+    sector = get_sector(symbol)
+    n = sum(get_sector(p["symbol"]) == sector for p in same)
+    if sector != DEFAULT_SECTOR and S.max_open_per_sector and n >= S.max_open_per_sector:
+        return f"sector limit: {n} {sector} {direction} trades already open"
+    return None
 
 
 def evaluate_stock(symbol: str, bars: pd.DataFrame, quote: dict, chain_loader, now: datetime,
@@ -701,6 +718,10 @@ def scan(now: Optional[datetime] = None, settings: Optional[StockScalpSettings] 
                         break
                     if len(open_plans) >= S.max_open:
                         break
+                    why = concentration_reason(symbol, c["direction"], open_plans, S)
+                    if why:
+                        out["rejected"][symbol] = why
+                        continue
                     left = daily_budget_left(open_plans, store.closed_on(now.date()), S)
                     lots, risk, why = size_position(c["levels"], c["lot"], symbol, left, c["settings"], S)
                     if not lots:

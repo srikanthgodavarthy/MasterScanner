@@ -385,7 +385,7 @@ def _run_loop(name: str, section: str, interval_secs: int, compute_fn, to_payloa
             if section is None:
                 # Job persists its own state; no snapshot to write.
                 delay = interval_secs - (time.time() - started)
-                if name == "index_scalp":          # also run just after each 5-minute bar closes
+                if name in ("index_scalp", "stock_scalp"):   # also run just after each 5-minute bar closes
                     from utils.index_scalp import seconds_to_next_bar
                     delay = min(delay, seconds_to_next_bar(now_ist()))
                 time.sleep(max(1.0, delay))

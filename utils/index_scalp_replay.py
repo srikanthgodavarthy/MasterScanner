@@ -73,6 +73,7 @@ def _simulate(bars: pd.DataFrame, sign: float, entry: float, stop_pts: float, t1
         if ts + BAR > deadline or (out_t1 is not None and (out_t2 is not None or t2 is None)):
             break
         held += 1
+        be = out_t1 == "T1" and beyond is None   # T1 reached on an earlier bar: the run stop is now the entry
         hi, lo = float(b["high"]), float(b["low"])
         fav = (hi - entry) if sign > 0 else (entry - lo)
         adv = (entry - lo) if sign > 0 else (hi - entry)
@@ -88,7 +89,9 @@ def _simulate(bars: pd.DataFrame, sign: float, entry: float, stop_pts: float, t1
             elif hit_t1:
                 out_t1, r_t1 = "T1", t1_r
         if out_t2 is None:
-            if hit_stop:
+            if be and ((lo <= entry) if sign > 0 else (hi >= entry)):
+                out_t2, r_t2 = "BREAKEVEN", 0.0
+            elif hit_stop and not be:
                 out_t2, r_t2 = "STOP", stop_r
             elif hit_t2:
                 out_t2, r_t2 = "T2", t2_r

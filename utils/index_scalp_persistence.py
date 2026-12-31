@@ -134,7 +134,31 @@ def candle_price(instrument_key: Optional[str], at: datetime) -> Optional[float]
         return None
 
 
-def advance(plan: dict, bars: pd.DataFrame, now: datetime) -> dict:
+_LIVE: dict = {}                       # {clock minute: {instrument_key: quote}} -- one batch call for all indices
+LIVE_QUOTE_MAX_AGE_S = 120
+
+
+def live_index_price(index: str, now: datetime) -> Optional[float]:
+    """The index's current price, or None when there is no fresh quote (exits then rest on the 5m bars)."""
+    try:
+        from utils import upstox_client as uc
+        from utils.stock_scalp import quote_is_fresh
+        minute = now.replace(second=0, microsecond=0)
+        if minute not in _LIVE:
+            _LIVE.clear()
+            _LIVE[minute] = uc._fetch_quotes_batch(list(uc._INDEX_INSTRUMENT_KEYS.values()))
+        q = _LIVE[minute].get(uc._INDEX_INSTRUMENT_KEYS.get(index.upper()))
+        if not quote_is_fresh(q, now, LIVE_QUOTE_MAX_AGE_S):
+            logger.info("[index_scalp] %s no fresh live quote for the exit check", index)
+            return None
+        px = float(q.get("last_price") or 0)
+        return px if px > 0 else None
+    except Exception:                                           # noqa: BLE001 -- bars still cover exits
+        logger.warning("[index_scalp] %s live quote failed", index, exc_info=True)
+        return None
+
+
+def advance(plan: dict, bars: pd.DataFrame, now: datetime, live_px: Optional[float] = None) -> dict:
     """Changes to an OPEN plan given the index bars completed by `now`. Recomputed from the entry each time, so a
     missed refresh or a restart cannot skip a stop or target (the first, partly pre-entry bar is read by its
     close only)."""
@@ -162,8 +186,11 @@ def advance(plan: dict, bars: pd.DataFrame, now: datetime) -> dict:
         partial = ts < seen                                 # opened before entry: only the close is after it
         if partial:
             hi = lo = float(b["close"])
-        if (lo <= lv["stop"]) if ce else (hi >= lv["stop"]):
-            return closed("SL", lo if partial else lv["stop"], end)
+        # [2026-12-31] after T1 the stop is the entry level, for bars that opened at/after the T1 time
+        be = t1 is not None and ts >= pd.Timestamp(t1)
+        stop = lv["ref"] if be else lv["stop"]
+        if (lo <= stop) if ce else (hi >= stop):
+            return closed("BREAKEVEN" if be else "SL", lo if partial else stop, end)
         if t1 is None and ((hi >= lv["t1"]) if ce else (lo <= lv["t1"])):
             t1 = end
         if lv.get("t2") is None:
@@ -171,6 +198,19 @@ def advance(plan: dict, bars: pd.DataFrame, now: datetime) -> dict:
                 return closed("T1", lv["t1"], end)
         elif (hi >= lv["t2"]) if ce else (lo <= lv["t2"]):
             return closed("T2", lv["t2"], end)
+    # the price right now, so a hit is not left until its 5-minute bar closes
+    if live_px is not None and seen <= pd.Timestamp(now) < deadline:
+        sign = 1 if ce else -1
+        stop = lv["ref"] if t1 is not None else lv["stop"]
+        if sign * (live_px - stop) <= 0:
+            return closed("BREAKEVEN" if t1 is not None else "SL", live_px, now)
+        if t1 is None and sign * (live_px - lv["t1"]) >= 0:
+            t1 = now
+        if lv.get("t2") is None:
+            if t1 is not None:
+                return closed("T1", lv["t1"], now)
+        elif sign * (live_px - lv["t2"]) >= 0:
+            return closed("T2", live_px, now)
     if now >= deadline:
         complete = not sel.empty and sel.index[-1] + _BAR >= deadline.floor("5min")
         stale = now >= deadline + timedelta(minutes=30) and (not sel.empty or now.date() > deadline.date())
@@ -190,11 +230,12 @@ def _live_greeks(plan: dict, premium: float, bars: pd.DataFrame, now: datetime) 
 
 
 def sync_index(index: str, res: dict, bars: pd.DataFrame, chain_rows: list, load_chain, now: datetime,
-               store, price_at=None, settings=None) -> dict:
+               store, price_at=None, settings=None, live_at=None) -> dict:
     """Advance this index's open plans, then reconcile the fresh signal with what is stored."""
     from utils.index_scalp import DEFAULT_SETTINGS, anchor_entry
     price_at, settings = price_at or candle_price, settings or DEFAULT_SETTINGS
 
+    live_at = live_at or live_index_price
     still_open = []
     for plan in [p for p in store.load_open() if p["index_name"] == index]:
         if not chain_rows:
@@ -202,7 +243,7 @@ def sync_index(index: str, res: dict, bars: pd.DataFrame, chain_rows: list, load
                 chain_rows = load_chain()[0]
             except Exception:                                   # noqa: BLE001 -- exits do not need the chain
                 logger.warning("[index_scalp] %s chain unavailable for open plan", index)
-        change = advance(plan, bars, now)
+        change = advance(plan, bars, now, live_at(index, now))
         same_expiry = not res.get("expiry") or res["expiry"] == plan["expiry"]
         bid = bid_for(chain_rows, plan["contract"]["strike"], plan["direction"]) if same_expiry else None
         if change.get("status") == "CLOSED":
