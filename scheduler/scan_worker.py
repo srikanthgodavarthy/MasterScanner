@@ -639,6 +639,7 @@ def _live_scan_records(df: pd.DataFrame) -> list[dict]:
     # to the DB as NULL as intended.
     _LIVE_SCANNER_STRUCTURALLY_OPTIONAL_COLS = {
         "SMC_Invalidation_Level", "SMC_OB_Proximal", "SMC_OB_Distal",
+        "cv5_room_r",      # [2026-12-31] None = no overhead resistance (utils/cv5_shadow.py)
     }
     invalid = {
         col: n for col, n in find_invalid_columns(df).items()
