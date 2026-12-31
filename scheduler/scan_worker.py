@@ -1224,6 +1224,9 @@ def _run_live_scanner_loop(interval_secs: int = LIVE_SCANNER_INTERVAL_SECS,
             # in-line with the batch loop, deliberately — not its own
             # scheduler/thread — which is the whole point of the
             # integration (see module docstring's Cadence section).
+            if batch_i == _dore_trigger_batch_i:
+                logger.info("[live_scanner] DORE Stage 1 %s after batch %d/%d",
+                            "starting" if dore_auto_enabled() else "skipped (auto-scan off)", batch_i + 1, n_batches)
             if batch_i == _dore_trigger_batch_i and dore_auto_enabled():
                 # [Explicit lifetime scoping, 2026-08-17] Same issue as
                 # df_raw/df_batch above, on a longer fuse: this `if` only
@@ -1244,7 +1247,11 @@ def _run_live_scanner_loop(interval_secs: int = LIVE_SCANNER_INTERVAL_SECS,
                 technical_plans = None
                 try:
                     from utils.dore_options_scan import compute_dore_technical_plans
+                    _s1_wall, _s1_cpu = time.monotonic(), time.thread_time()
                     dore_result = compute_dore_technical_plans(live_pool=dict(merged))
+                    # CPU is this thread's only; work done in worker pools shows in the [cpu] line instead
+                    logger.info("[live_scanner] DORE Stage 1 finished: %.1fs elapsed, %.1fs CPU on the scanner thread",
+                                time.monotonic() - _s1_wall, time.thread_time() - _s1_cpu)
                     technical_plans = dore_result.get("technical_plans", [])
                     scan_id = save_snapshot("dore_technical_plans", payload=dore_result,
                                              row_count=len(technical_plans), status="completed")

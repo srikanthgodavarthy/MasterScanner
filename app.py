@@ -68,6 +68,9 @@ if not logging.getLogger().handlers:
 # is the real signal this process's allocator is actually tuned.
 log_malloc_tuning_state(logging.getLogger("app"), _malloc_tuning_result)
 
+from utils.cpu_monitor import start_cpu_monitor
+start_cpu_monitor()     # logging only: one "[cpu]" line a minute (MASTERSCANNER_CPU_MONITOR=0 to stop)
+
 load_dotenv()  # picks up UPSTOX_ACCESS_TOKEN from a local .env if present
 
 # 2026-07-23: the Market Intelligence (30s) / F&O Scan (60s) / Live
