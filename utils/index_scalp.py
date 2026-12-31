@@ -164,6 +164,8 @@ class ScalpSettings:
     sebi_pct: float = 0.0001
     stamp_buy_pct: float = 0.003
     gst_pct: float = 18.0
+    # -- 1-minute reversal detector: LOG ONLY (utils/index_scalp_shadow.py)
+    reversal_shadow: bool = True
 
     def __post_init__(self):
         """Reject FVG settings that would make the target tiers meaningless."""
@@ -1056,6 +1058,12 @@ def compute_index_scalps(now: Optional[datetime] = None,
             logger.info("[index_scalp] %s no signal: %s", index, r["reason"])
         for n in (r.get("direction_read") or {}).get("feed_notes", []):
             logger.info("[index_scalp] %s feed note: %s", index, n)
+    if settings.reversal_shadow:
+        try:                                    # background thread, log only: cannot change or delay `out`
+            from utils import index_scalp_shadow as shadow
+            shadow.start(out, now, settings)
+        except Exception:                                       # noqa: BLE001
+            logger.warning("[index_scalp] reversal shadow not started", exc_info=True)
     return out
 
 

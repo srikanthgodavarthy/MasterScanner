@@ -201,6 +201,14 @@ net score of +3 or more, PE −3 or less. Signals are offered inside anchored en
 the lane stands aside when the move is over-extended or the day is choppy. If the futures feed
 is missing, stale or misaligned, the VWAP vote counts as zero.
 
+### Reversal detector (shadow mode, log only)
+
+A 1-minute fast reversal detector runs beside the lane (`reversal_shadow`, on by default). It **never creates,
+blocks or changes a trade**. It records each watch and confirmation in `index_scalp_reversal_shadow`; create the
+table once with `SHADOW_SCHEMA_SQL` from `utils/index_scalp_shadow.py`. It adds one 1-minute index request per
+index per refresh, plus futures requests when a candidate appears. Score the log with
+`python scripts/reversal_shadow_report.py --days 20`.
+
 ### Levels and contract
 
 * Underlying levels from 5-minute ATR: stop 1.0×, T1 1.5×, T2 3.0×.
