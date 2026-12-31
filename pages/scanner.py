@@ -6349,37 +6349,73 @@ def _index_scalp_fragment():
     _index_scalp_panel()
 
 
-def _stock_scalp_frame(plans: list, closed: bool) -> "pd.DataFrame":
-    """Stored Stock Scalp PAPER plans as a display table. Pure."""
+def _stock_scalp_plans_html(plans: list, closed: bool) -> str:
+    """Stored Stock Scalp PAPER plans, laid out like the Index Scalp tables. A hit target box is filled green,
+    a hit SL red. Pure."""
+    hit_style = ' style="background:rgba(63,185,80,0.28);box-shadow:inset 0 0 0 1px #3fb950;"'
+    sl_style = ' style="background:rgba(248,81,73,0.30);box-shadow:inset 0 0 0 1px #f85149;"'
+
+    def m(v):
+        return f"₹{float(v):,.2f}" if v is not None else "—"
+
+    def sub(text):
+        return f'<div style="font-size:11px;color:var(--muted);">{html.escape(text)}</div>' if text else ""
+
+    heads = (["Stock", "Signal / Strike", "Seen", "Entry Ask", "Exit Bid", "P&L", "Net ₹", "Closed", "Reason"]
+             if closed else
+             ["Stock", "Signal / Strike", "Seen", "Entry Ask", "Current Bid", "P&L", "≈ SL", "≈ T1", "≈ T2",
+              "Exit By"])
     rows = []
     for p in plans:
-        u, m = p.get("underlying") or {}, p.get("meta") or {}
+        u, meta = p.get("underlying") or {}, p.get("meta") or {}
         entry = p["entry_premium"]
-        risk = entry - p["stop_premium"]
-        row = {
-            "Symbol": p["symbol"], "Dir": p["direction"], "Signal": f"{p['signal_at']:%d %b %H:%M}",
-            "Votes": f"{abs(m.get('score') or 0)}/4", "Underlying": u.get("entry"), "VWAP": u.get("vwap"),
-            "Contract": f"{p['strike']:g} {p['direction']}", "Expiry": p["expiry"],
-            "Delta": p.get("delta"), "IV": p.get("iv"), "Qty": p["qty"], "Entry": entry,
-            "SL": p["stop_premium"], "T1": p["t1_premium"], "T2": p.get("t2_premium"),
-            "R:R (net)": m.get("rr_net"), "R:R (T1)": round((p["t1_premium"] - entry) / risk, 2) if risk > 0 else None,
-            "Planned risk ₹": p["risk_amount"],
-        }
+        px = p.get("exit_premium") if closed else p.get("last_premium")
+        pnl = "—"
+        if px is not None:
+            d = px - entry
+            col = "#3fb950" if d > 0 else "#f85149" if d < 0 else "#8b949e"
+            pnl = f'<span style="color:{col};">{d:+,.2f} ({d / entry * 100:+.2f}%)</span>'
+        warn = meta.get("warning")
+        if meta.get("unmonitored_since"):
+            warn = (f"⚠ NOT fully monitored since {meta['unmonitored_since']} "
+                    f"(no {', '.join(meta.get('unmonitored_missing') or [])} quote)")
+        quoted = f"at {p['last_quote_at']:%H:%M}" if not closed and p.get("last_quote_at") else ""
+        cells = [html.escape(p["symbol"]) + ("" if closed else sub(warn)),
+                 f"{p['strike']:g} {p['direction']}" + sub(f"{p['expiry']} · qty {p['qty']}"),
+                 f"{p['seen_at']:%d %b %H:%M}", m(entry), m(px) + sub(quoted), pnl]
+        marked, stopped = set(), set()
         if closed:
-            row.update({"Status": p.get("closed_reason"), "Exit": p.get("exit_premium"),
-                        "Gross ₹": p.get("gross_pnl"), "Net ₹": p.get("net_pnl"),
-                        "Closed": f"{p['closed_at']:%d %b %H:%M}"})
+            net, reason = p.get("net_pnl"), p.get("closed_reason") or "—"
+            if reason in ("SL", "UNDERLYING_STOP"):
+                stopped.add(len(cells) + 2)                              # the Reason box
+            elif reason in ("T1", "T2") or p.get("t1_hit_at"):
+                marked.add(len(cells) + 2)
+            if p.get("t1_hit_at") and reason not in ("T1", "T2"):
+                reason += " (T1 hit)"
+            cells += [f"₹{net:+,.0f}" if net is not None else "—", f"{p['closed_at']:%d %b %H:%M}",
+                      html.escape(reason)]
         else:
-            warn = m.get("warning")
-            if m.get("unmonitored_since"):
-                warn = (f"⚠ NOT fully monitored since {m['unmonitored_since']} "
-                        f"(no {', '.join(m.get('unmonitored_missing') or [])} quote)")
-            row.update({"Status": "T1 hit, stop at entry" if p.get("t1_hit_at") else "OPEN",
-                        "Bid": p.get("last_premium"),
-                        "Quoted": f"{p['last_quote_at']:%H:%M}" if p.get("last_quote_at") else "—",
-                        "Note": warn or ""})
-        rows.append(row)
-    return pd.DataFrame(rows)
+            done = p.get("t1_hit_at") is not None
+            for prem, level in (("stop_premium", "stop"), ("t1_premium", "t1"), ("t2_premium", "t2")):
+                if p.get(prem) is None:
+                    cells.append("—")
+                    continue
+                if level == "t1" and done:
+                    marked.add(len(cells))
+                at = f"STOCK {u[level]:,.0f}" if u.get(level) is not None else ""
+                if level == "t1" and done:
+                    at += " ✓"
+                if level == "stop" and done:
+                    at += f" · stop now at entry {m(entry)}"
+                cells.append(f"≈ {m(p[prem])}" + sub(at))
+            cells.append(f"{p['time_stop']:%H:%M}")
+        rows.append('<tr class="ap-row">' + "".join(
+            f"<td{sl_style if i in stopped else hit_style if i in marked else ''}>{c}</td>"
+            for i, c in enumerate(cells)) + "</tr>")
+    head = "".join(f"<th>{h}</th>" for h in heads)
+    body = "".join(rows) or f'<tr class="ap-row"><td colspan="{len(heads)}">None</td></tr>'
+    return (f'<div style="overflow-x:auto;"><table class="ap-table"><thead><tr>{head}</tr></thead>'
+            f'<tbody>{body}</tbody></table></div>')
 
 
 @st.fragment(run_every=_FO_SCAN_REFRESH_SECS)
@@ -6397,7 +6433,7 @@ def _stock_scalp_fragment():
             return
         open_plans, closed = store.load_open(), store.load_closed(200)
         if open_plans:
-            st.dataframe(_stock_scalp_frame(open_plans, False), hide_index=True, use_container_width=True)
+            st.markdown(_stock_scalp_plans_html(open_plans, closed=False), unsafe_allow_html=True)
         else:
             st.caption("No open Stock Scalp trades.")
         with st.expander("Stock Scalp performance (paper, last 200 closed)", expanded=False):
@@ -6413,7 +6449,7 @@ def _stock_scalp_fragment():
             cols[4].metric("Profit factor", "—" if r["profit_factor"] is None else r["profit_factor"])
             if r["unpriced"]:
                 st.caption(f"{r['unpriced']} exit(s) had no usable quote and are left out of P&L.")
-            st.dataframe(_stock_scalp_frame(closed, True), hide_index=True, use_container_width=True)
+            st.markdown(_stock_scalp_plans_html(closed, closed=True), unsafe_allow_html=True)
     except Exception:
         logger.exception("[scanner] Stock Scalp panel failed to render (non-fatal)")
         st.caption("Stock Scalp is unavailable (is the stock_scalp_plans table created? details are in the log).")
